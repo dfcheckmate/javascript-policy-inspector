@@ -21,7 +21,11 @@ node_modules
 *.pem
 dist-edge/
 dist-firefox/
+dist-*.zip
 service-worker.bundled.js
+
+# OS noise
+.DS_Store
 
 # Mozilla AMO signing credentials — DO NOT COMMIT
 .env
