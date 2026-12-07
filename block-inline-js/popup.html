@@ -14,6 +14,7 @@
     <p id="mode-label" class="mode-label">…</p>
     <p id="mode-detail" class="mode-detail"></p>
     <p id="summary" class="summary"></p>
+    <p id="resource-posture" class="posture"></p>
     <p id="rule" class="rule"></p>
   </fieldset>
 
@@ -25,6 +26,20 @@
     </p>
     <div id="flag-controls"></div>
     <p id="removal-hint" class="hint"></p>
+  </details>
+
+  <details id="resources" open>
+    <summary>Resource policies <span id="resource-summary" class="summary-chip"></span></summary>
+    <p id="resource-hint" class="hint">
+      Per-site restrictions for everything that is not JavaScript (images,
+      fetch, frames, fonts, styles, media, workers, manifests). They are
+      separate from the script flags above and can never weaken them.
+      Everything is allowed until you change a row — the composed CSP below
+      is what the page actually receives.
+    </p>
+    <div id="resource-controls"></div>
+    <p id="resource-warnings" class="hint warn" hidden></p>
+    <p id="resource-note" class="hint" hidden></p>
   </details>
 
   <div class="actions">
@@ -73,6 +88,28 @@
       <button type="submit">Add</button>
     </form>
     <ul id="exc-list"></ul>
+  </fieldset>
+
+  <fieldset>
+    <legend>Allowed script hashes on this site</legend>
+    <form id="allow-hash-form">
+      <input
+        id="allow-hash-input"
+        type="text"
+        placeholder="sha256-… token, or paste script code to hash"
+        autocomplete="off"
+      />
+      <select id="allow-hash-kind" title="Hash kind">
+        <option value="script">script</option>
+        <option value="attr">handler</option>
+      </select>
+      <button type="submit">Allow</button>
+    </form>
+    <p class="hint">
+      Paste a sha256-… token from the Activity panel, or paste script code
+      to compute its token. The hash is computed over the exact text you paste.
+    </p>
+    <ul id="allow-hash-list"></ul>
   </fieldset>
 
   <h2>Inventory</h2>

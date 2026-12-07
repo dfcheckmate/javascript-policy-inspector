@@ -8,6 +8,13 @@ import {
   enforceInlineBase,
 } from "./lib/flags.js";
 import { normalizeHostForRule } from "./lib/host.js";
+import { canonicalAllowKey, normalizeInlineHash } from "./lib/allow.js";
+import {
+  RESOURCE_DIRECTIVES,
+  NETWORK_KEYS,
+  RESOURCE_MODES,
+} from "./lib/directives.js";
+import { isNetworkBlockEvent } from "./lib/stats.js";
 import { beautify } from "./lib/beautify.js";
 import { highlight } from "./lib/highlight.js";
 
@@ -24,6 +31,10 @@ const els = {
   excForm: document.getElementById("exc-form"),
   excInput: document.getElementById("exc-input"),
   excList: document.getElementById("exc-list"),
+  allowHashForm: document.getElementById("allow-hash-form"),
+  allowHashInput: document.getElementById("allow-hash-input"),
+  allowHashKind: document.getElementById("allow-hash-kind"),
+  allowHashList: document.getElementById("allow-hash-list"),
   exportBtn: document.getElementById("export-btn"),
   importBtn: document.getElementById("import-btn"),
   importFile: document.getElementById("import-file"),
@@ -34,6 +45,11 @@ const els = {
   profileBadge: document.getElementById("profile-badge"),
   botWarning: document.getElementById("bot-warning"),
   flagControls: document.getElementById("flag-controls"),
+  resourceControls: document.getElementById("resource-controls"),
+  resourceWarnings: document.getElementById("resource-warnings"),
+  resourceNote: document.getElementById("resource-note"),
+  resourcePosture: document.getElementById("resource-posture"),
+  resourceSummary: document.getElementById("resource-summary"),
   removalHint: document.getElementById("removal-hint"),
   resetSite: document.getElementById("reset-site"),
   resetTab: document.getElementById("reset-tab"),
@@ -193,6 +209,288 @@ function checkedFlags() {
   return out;
 }
 
+// ---------------------------------------------------------------------------
+// resource policies (non-script resource types)
+// ---------------------------------------------------------------------------
+
+/** Human label per tri-state mode. */
+const RESOURCE_MODE_LABELS = {
+  [RESOURCE_MODES.ALLOW]: "Allow",
+  [RESOURCE_MODES.THIRD_PARTY]: "Third-party",
+  [RESOURCE_MODES.BLOCK]: "Block all",
+};
+
+/** Modes currently stored for the active host. @type {{[key: string]: string}} */
+let lastResourceModes = {};
+/** Per-directive allowed origins for the active host. @type {{[key: string]: string[]}} */
+let lastResourceAllows = {};
+
+/** @param {string} key @returns {"allow"|"thirdParty"|"block"} */
+function resourceModeFor(key) {
+  const mode = lastResourceModes?.[key];
+  return mode === RESOURCE_MODES.THIRD_PARTY || mode === RESOURCE_MODES.BLOCK
+    ? mode
+    : RESOURCE_MODES.ALLOW;
+}
+
+/**
+ * Live blocked count for one resource key: CSP directives are counted from
+ * the violation ledger (per effective directive), network keys from the
+ * network ledger (per blocked request type).
+ * @param {string} key
+ * @param {object | null} stats
+ * @param {boolean} isNetwork
+ * @returns {number}
+ */
+function resourceCountFor(key, stats, isNetwork) {
+  if (!stats) return 0;
+  const bucket = isNetwork ? stats.networkByKey : stats.byDirective;
+  return bucket?.[key] ?? 0;
+}
+
+/**
+ * Renders one tri-state control (Allow / Third-party / Block all).
+ * @param {string} key
+ * @param {"allow"|"thirdParty"|"block"} mode
+ * @returns {HTMLElement}
+ */
+function resourceModeControl(key, mode) {
+  const group = document.createElement("div");
+  group.className = "res-modes";
+  group.setAttribute("role", "group");
+  group.setAttribute("aria-label", `${key} policy`);
+  for (const value of [
+    RESOURCE_MODES.ALLOW,
+    RESOURCE_MODES.THIRD_PARTY,
+    RESOURCE_MODES.BLOCK,
+  ]) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = `res-mode${mode === value ? " active" : ""}`;
+    btn.dataset.resKey = key;
+    btn.dataset.resMode = value;
+    btn.textContent = RESOURCE_MODE_LABELS[value];
+    group.append(btn);
+  }
+  return group;
+}
+
+/**
+ * Renders the per-directive origin allowlist editor (third-party mode only —
+ * in "block all" mode nothing is allowed, and the network keys have no
+ * origin list at all).
+ * @param {string} key
+ * @param {string[]} origins
+ * @returns {HTMLElement}
+ */
+function resourceAllowEditor(key, origins) {
+  const wrap = document.createElement("div");
+  wrap.className = "res-allow";
+
+  const list = document.createElement("ul");
+  list.className = "res-allow-list";
+  for (const origin of origins ?? []) {
+    const li = document.createElement("li");
+    const code = document.createElement("code");
+    code.className = "hash";
+    code.textContent = origin;
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.dataset.resRemove = origin;
+    btn.dataset.resKey = key;
+    btn.title = "Remove this allowed origin";
+    btn.textContent = "×";
+    li.append(code, btn);
+    list.append(li);
+  }
+  wrap.append(list);
+
+  const form = document.createElement("form");
+  form.className = "res-allow-form";
+  form.dataset.resKey = key;
+  const input = document.createElement("input");
+  input.type = "text";
+  input.placeholder = "https://cdn.example.com";
+  input.autocomplete = "off";
+  const add = document.createElement("button");
+  add.type = "submit";
+  add.textContent = "Add";
+  form.append(input, add);
+  wrap.append(form);
+  return wrap;
+}
+
+/**
+ * Renders one resource row: title, live blocked count, tri-state control,
+ * hint and (for CSP directives in third-party mode) the origin allowlist.
+ * @param {{key: string, label: string, hint: string}} def
+ * @param {boolean} isNetwork
+ * @param {object | null} stats
+ * @returns {HTMLElement}
+ */
+function resourceRow(def, isNetwork, stats) {
+  const mode = resourceModeFor(def.key);
+  const row = document.createElement("div");
+  row.className = "res-row";
+
+  const head = document.createElement("div");
+  head.className = "res-head";
+  const name = document.createElement("span");
+  name.className = "res-name";
+  name.textContent = def.key;
+  const label = document.createElement("span");
+  label.className = "res-label";
+  label.textContent = def.label;
+  head.append(name, label);
+  const count = resourceCountFor(def.key, stats, isNetwork);
+  if (count > 0) {
+    const badge = document.createElement("span");
+    badge.className = "res-count hot";
+    badge.textContent = count;
+    badge.title = isNetwork
+      ? "requests blocked at the network level"
+      : "CSP violations for this directive";
+    head.append(badge);
+  }
+  row.append(head);
+
+  row.append(resourceModeControl(def.key, mode));
+
+  const hint = document.createElement("p");
+  hint.className = "res-hint";
+  hint.textContent = isNetwork
+    ? `${def.hint} Blocked by a network rule, not by CSP.`
+    : def.hint;
+  row.append(hint);
+
+  if (!isNetwork && mode === RESOURCE_MODES.THIRD_PARTY) {
+    row.append(resourceAllowEditor(def.key, lastResourceAllows?.[def.key] ?? []));
+  }
+  return row;
+}
+
+/**
+ * Renders the whole "Resource policies" section: the CSP directives first,
+ * then the network-level blocks (which have no CSP equivalent).
+ * @param {{[key: string]: string}} modes
+ * @param {{[key: string]: string[]}} allows
+ * @param {object | null} stats
+ */
+function renderResourceControls(modes, allows, stats) {
+  lastResourceModes = modes ?? {};
+  lastResourceAllows = allows ?? {};
+  els.resourceControls.replaceChildren();
+
+  const cspHeader = document.createElement("p");
+  cspHeader.className = "res-header";
+  cspHeader.textContent = "CSP directives";
+  els.resourceControls.append(cspHeader);
+  for (const def of RESOURCE_DIRECTIVES) {
+    els.resourceControls.append(resourceRow(def, false, stats));
+  }
+
+  const netHeader = document.createElement("p");
+  netHeader.className = "res-header";
+  netHeader.textContent = "Network-level blocks";
+  els.resourceControls.append(netHeader);
+  const netNote = document.createElement("p");
+  netNote.className = "res-hint";
+  netNote.textContent =
+    "These request types have no CSP directive, so they are blocked by the " +
+    "extension's network rules instead.";
+  els.resourceControls.append(netNote);
+  for (const def of NETWORK_KEYS) {
+    els.resourceControls.append(resourceRow(def, true, stats));
+  }
+}
+
+/**
+ * Summarises the active resource restrictions into a one-line readout.
+ *
+ * The resource section is a separate arm from the script flags, so without
+ * this line a site with, say, `img-src` blocked still reads as "All scripts
+ * allowed. Activity is being observed." — the user sees no trace of the
+ * restriction they configured. The summary chip next to the disclosure
+ * carries the same information at a glance.
+ *
+ * @param {{[key: string]: string}} modes
+ * @param {{[key: string]: string[]}} allows
+ */
+function renderResourcePosture(modes, allows) {
+  const active = [];
+  for (const def of RESOURCE_DIRECTIVES) {
+    const mode = modes?.[def.key];
+    if (mode === RESOURCE_MODES.THIRD_PARTY || mode === RESOURCE_MODES.BLOCK) {
+      const label =
+        mode === RESOURCE_MODES.BLOCK
+          ? "blocked"
+          : "third-party only";
+      const extra = (allows?.[def.key] ?? []).length;
+      active.push(
+        `${def.key} ${label}${extra ? ` (+${extra} allowed)` : ""}`,
+      );
+    }
+  }
+  const network = [];
+  for (const def of NETWORK_KEYS) {
+    const mode = modes?.[def.key];
+    if (mode === RESOURCE_MODES.THIRD_PARTY || mode === RESOURCE_MODES.BLOCK) {
+      network.push(`${def.key} ${mode === RESOURCE_MODES.BLOCK ? "blocked" : "third-party only"}`);
+    }
+  }
+
+  if (active.length === 0 && network.length === 0) {
+    els.resourcePosture.textContent =
+      "Resource policies: none set — all resource types are allowed.";
+    els.resourcePosture.classList.remove("active");
+    els.resourceSummary.textContent = "none set";
+    els.resourceSummary.classList.remove("active");
+    return;
+  }
+
+  const parts = [];
+  if (active.length > 0) parts.push(active.join(", "));
+  if (network.length > 0) parts.push(`network: ${network.join(", ")}`);
+  els.resourcePosture.textContent = `Resource policies: ${parts.join(" · ")}.`;
+  els.resourcePosture.classList.add("active");
+  const n = active.length + network.length;
+  els.resourceSummary.textContent = `${n} active`;
+  els.resourceSummary.classList.add("active");
+}
+
+/**
+ * Shows the conflict notes the composer produced (e.g. a `worker-src`
+ * downgrade under `script-src 'none'`).
+ * @param {string[]} warnings
+ */
+function renderResourceWarnings(warnings) {
+  const list = (warnings ?? []).filter(Boolean);
+  if (list.length === 0) {
+    els.resourceWarnings.hidden = true;
+    els.resourceWarnings.textContent = "";
+    return;
+  }
+  els.resourceWarnings.hidden = false;
+  els.resourceWarnings.textContent = list.join(" ");
+}
+
+/**
+ * Reports a resource-policy change that needed an automatic script-posture
+ * adjustment (e.g. `default-src` needs an explicit `script-src`).
+ * @param {string[]} autoEnabled
+ */
+function renderResourceAutoEnabled(autoEnabled) {
+  if (!autoEnabled || autoEnabled.length === 0) {
+    els.resourceNote.hidden = true;
+    els.resourceNote.textContent = "";
+    return;
+  }
+  els.resourceNote.hidden = false;
+  els.resourceNote.textContent =
+    `Blocking inline scripts was enabled for you (${autoEnabled.join(", ")}) ` +
+    `so this restriction can be expressed. Reload the page to apply it.`;
+}
+
 function setFlagError(message, ref) {
   if (message) {
     let p = document.getElementById("flag-error");
@@ -315,11 +613,21 @@ async function activeTabContext() {
   return { host: normalizeHostForRule(url.hostname), tabId: tab.id };
 }
 
-/** Shows the CSP the extension would enforce, per the service worker's activeCsp. */
-function renderRuleStatus(activeCsp) {
-  els.rule.textContent = activeCsp
-    ? `CSP rule: ACTIVE \u2192 ${activeCsp}`
-    : "CSP rule: none (Observe or not applied)";
+/** Shows the CSP + DOM-filter arms the extension enforces. */
+function renderRuleStatus({ csp, domFilters, autoEnabled } = {}) {
+  const parts = [];
+  parts.push(
+    csp
+      ? `CSP rule: ACTIVE \u2192 ${csp}`
+      : "CSP rule: none (Observe or not applied)",
+  );
+  if (domFilters && domFilters.length > 0) {
+    parts.push(`DOM strip: ${domFilters.join(", ")}`);
+  }
+  if (autoEnabled && autoEnabled.length > 0) {
+    parts.push(`auto-enabled: ${autoEnabled.join(", ")}`);
+  }
+  els.rule.textContent = parts.join(" | ");
 }
 
 function fmtClock(ts) {
@@ -390,6 +698,61 @@ function renderExceptions(list) {
     btn.textContent = "×";
     li.append(btn);
     els.excList.append(li);
+  }
+}
+
+/**
+ * Computes the CSP sha256 token for a script's source text: "sha256-" + the
+ * base64 digest over the exact bytes provided, matching the token CSP would
+ * use to allow an inline script whose source equals `text`.
+ * @param {string} text
+ * @returns {Promise<string>}
+ */
+async function sha256Token(text) {
+  const digest = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(text),
+  );
+  const bin = String.fromCharCode(...new Uint8Array(digest));
+  return `sha256-${btoa(bin)}`;
+}
+
+/** Lists per-host allowed inline script/handler hashes with a remove affordance. */
+function renderInlineAllows(inlineAllows) {
+  els.allowHashList.replaceChildren();
+  const entries = [
+    ...(inlineAllows?.scripts ?? []).map((hash) => ({ kind: "script", hash })),
+    ...(inlineAllows?.attrs ?? []).map((hash) => ({ kind: "attr", hash })),
+  ];
+  if (entries.length === 0) {
+    const li = document.createElement("li");
+    li.className = "muted";
+    li.textContent = "no inline scripts allowed by hash yet";
+    els.allowHashList.append(li);
+    return;
+  }
+  for (const { kind, hash } of entries) {
+    const li = document.createElement("li");
+    const code = document.createElement("code");
+    code.className = "hash";
+    code.title = "sha256 token (click to copy)";
+    code.textContent = hash;
+    code.addEventListener("click", () => {
+      navigator.clipboard?.writeText?.(hash);
+    });
+    li.append(code);
+    const kindSpan = document.createElement("span");
+    kindSpan.className = "hash-kind";
+    kindSpan.textContent = kind;
+    li.append(kindSpan);
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.dataset.removeHash = hash;
+    btn.dataset.removeKind = kind;
+    btn.title = "Remove this hash allowance";
+    btn.textContent = "×";
+    li.append(btn);
+    els.allowHashList.append(li);
   }
 }
 
@@ -509,13 +872,17 @@ async function refreshUi() {
   lastExceptions = exceptions;
   lastContainerAllows = containerAllows;
   renderModeReadout(state.flags);
-  renderRuleStatus(state.activeCsp);
+  renderRuleStatus({ csp: state.activeCsp, domFilters: state.domFilters, autoEnabled: state.autoEnabled });
   renderFlagControls(state.flags, lastStats);
   updateRemovalHint(state.flags);
   updateBotWarning(state.flags);
   renderPaused(state.pausedUntil);
   renderTabOverride(Boolean(state.tabOverride));
   renderExceptions(exceptions);
+  renderInlineAllows(lastInlineAllows);
+  renderResourceControls(state.resourcePolicies, state.resourceAllows, lastStats);
+  renderResourcePosture(state.resourcePolicies, state.resourceAllows);
+  renderResourceWarnings(state.warnings);
   await loadActivity();
 }
 
@@ -560,6 +927,71 @@ els.flagControls.addEventListener("change", async (event) => {
   const res = await traceSend({ type: "set-policy", host, flags: candidate });
   if (res?.error) {
     setFlagError(`Error: ${res.error}`, cb);
+    return;
+  }
+  await refreshUi();
+});
+
+// Resource policies (non-script resource types). The tri-state control sends
+// the whole mode map for the host; "allow" entries are dropped by the
+// service worker, so the stored map only ever holds real restrictions.
+els.resourceControls.addEventListener("click", async (event) => {
+  if (!host) return;
+  const remove = event.target.closest("button[data-res-remove]");
+  if (remove) {
+    const res = await traceSend({
+      type: "remove-resource-allow",
+      host,
+      directive: remove.dataset.resKey,
+      origin: remove.dataset.resRemove,
+    });
+    if (res?.error) {
+      showAllowNote(`Error: ${res.error}`, false);
+      return;
+    }
+    await refreshUi();
+    return;
+  }
+  const modeBtn = event.target.closest("button[data-res-mode]");
+  if (!modeBtn) return;
+  const key = modeBtn.dataset.resKey;
+  const mode = modeBtn.dataset.resMode;
+  const next = { ...lastResourceModes };
+  if (mode === RESOURCE_MODES.ALLOW) delete next[key];
+  else next[key] = mode;
+  const res = await traceSend({
+    type: "set-resource-policies",
+    host,
+    modes: next,
+  });
+  if (res?.error) {
+    showAllowNote(`Error: ${res.error}`, false);
+    return;
+  }
+  renderResourceAutoEnabled(res?.autoEnabled);
+  await refreshUi();
+  showAllowNote(
+    "Resource policy saved — reload the page for the CSP directives to apply.",
+    true,
+  );
+});
+
+els.resourceControls.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (!host) return;
+  const form = event.target.closest("form.res-allow-form");
+  if (!form) return;
+  const input = form.querySelector("input");
+  const origin = input?.value?.trim();
+  if (!origin) return;
+  const res = await traceSend({
+    type: "add-resource-allow",
+    host,
+    directive: form.dataset.resKey,
+    origin,
+  });
+  if (res?.error) {
+    showAllowNote(`Error: ${res.error}`, false);
     return;
   }
   await refreshUi();
@@ -642,6 +1074,52 @@ els.excList.addEventListener("click", async (event) => {
   const origin = event.target?.dataset?.origin;
   if (!origin || !host) return;
   await traceSend({ type: "remove-exception", host, origin });
+  await refreshUi();
+});
+
+// Allow an inline script/handler by hash: accepts an existing "sha256-…"
+// token verbatim, or treats the pasted text as script source to hash (computed
+// client-side with WebCrypto, so no source ever leaves the popup).
+els.allowHashForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (!host) return;
+  const raw = els.allowHashInput.value.trim();
+  if (!raw) return;
+  const kind = els.allowHashKind.value === "attr" ? "attr" : "script";
+  let hash;
+  try {
+    hash = normalizeInlineHash(raw);
+  } catch {
+    try {
+      hash = await sha256Token(raw);
+    } catch (err) {
+      showAllowNote(`Could not hash input: ${err.message}`, false);
+      return;
+    }
+  }
+  const res = await traceSend({ type: "add-inline-allow", host, kind, hash });
+  if (res?.error) {
+    showAllowNote(`Allow failed: ${res.error}`, false);
+    return;
+  }
+  els.allowHashInput.value = "";
+  showAllowNote(`${kind} hash allowed \u2014 reload to apply?`, true);
+  await refreshUi();
+});
+
+els.allowHashList.addEventListener("click", async (event) => {
+  const btn = event.target.closest("button[data-remove-hash]");
+  if (!btn || !host) return;
+  const res = await traceSend({
+    type: "remove-inline-allow",
+    host,
+    kind: btn.dataset.removeKind,
+    hash: btn.dataset.removeHash,
+  });
+  if (res?.error) {
+    showAllowNote(`Remove failed: ${res.error}`, false);
+    return;
+  }
   await refreshUi();
 });
 
@@ -771,7 +1249,34 @@ const KIND_LABELS = {
   "csp-violation": "CSP block",
   "script-element": "container",
   "javascript-url": "javascript: URL",
+  net: "network",
 };
+
+/**
+ * One-line description of an activity entry. CSP violations name the
+ * directive that was responsible; network-level blocks are labelled apart
+ * from them so the two arms are never confused.
+ * @param {object} e
+ * @returns {string}
+ */
+function activityLabel(e) {
+  if (e.kind === "csp-violation") {
+    const directive = e.effectiveDirective ?? e.directive ?? "violation";
+    return `CSP · ${directive}${e.sample ? ` sample="${e.sample}"` : ""}`;
+  }
+  if (e.kind === "net" && isNetworkBlockEvent(e)) {
+    return `network · ${e.type ?? "request"} blocked`;
+  }
+  if (e.kind === "script-element") {
+    return `${KIND_LABELS[e.kind] ?? e.kind} (${e.category ?? "?"})${
+      e.action === "removed" ? " — removed" : ""
+    }: ${e.snippet ?? e.url ?? ""}`;
+  }
+  if (e.kind === "inline-script" || e.kind === "inline-handler") {
+    return `${KIND_LABELS[e.kind] ?? e.kind}${e.snippet ? `: ${e.snippet}` : ""}`;
+  }
+  return `${KIND_LABELS[e.kind] ?? e.kind}${e.url ? `: ${e.url}` : ""}`;
+}
 
 function renderInventory(stats) {
   const el = els.inventory;
@@ -789,6 +1294,7 @@ function renderInventory(stats) {
     ["inline-script", "inline", stats.inlineScripts],
     ["inline-handler", "handlers", stats.inlineHandlers],
     ["csp-violation", "blocked", stats.blocked],
+    ["network-blocked", "net blocked", stats.networkBlocked ?? 0],
     ["removed", "removed", stats.removed],
     ["net", "network", stats.netRequests ?? 0],
   ];
@@ -804,7 +1310,11 @@ function renderInventory(stats) {
       const btn = document.createElement("button");
       btn.type = "button";
       btn.dataset.view = view;
-      btn.className = `count${label === "blocked" || label === "removed" ? " hot" : ""}`;
+      btn.className = `count${
+        label === "blocked" || label === "removed" || label === "net blocked"
+          ? " hot"
+          : ""
+      }`;
       const b = document.createElement("b");
       b.textContent = n;
       btn.append(b, label);
@@ -820,13 +1330,14 @@ function detailRows(view, events) {
     "inline-script": (e) => e.kind === "inline-script",
     "inline-handler": (e) => e.kind === "inline-handler",
     "csp-violation": (e) => e.kind === "csp-violation",
+    "network-blocked": (e) => e.kind === "net" && isNetworkBlockEvent(e),
     removed: (e) => e.kind === "script-element" && e.action === "removed",
     net: (e) => e.kind === "net",
   };
   const byKey = new Map();
   for (const e of events.filter(matchers[view] ?? (() => false))) {
     const key =
-      view === "net"
+      view === "net" || view === "network-blocked"
         ? `${e.method}:${e.url}`
         : (e.hash ??
           e.url ??
@@ -842,9 +1353,9 @@ function detailRows(view, events) {
     if ((view === "first" || view === "third") && row.origin) {
       action = { kind: "origin", value: row.origin };
     } else if (view === "inline-script" && row.hash) {
-      action = { kind: "script", value: row.hash };
+      action = { kind: "script", value: canonicalAllowKey(row.hash) };
     } else if (view === "inline-handler" && row.hash) {
-      action = { kind: "attr", value: row.hash };
+      action = { kind: "attr", value: canonicalAllowKey(row.hash) };
     } else if (view === "removed" && row.digest) {
       action = { kind: "container", value: row.digest };
     }
@@ -854,7 +1365,7 @@ function detailRows(view, events) {
 
 function appendDetailRow(
   el,
-  { cls, label, badgeValue, allowed, allowKind, allowValue, source, sourceUrl },
+  { cls, label, badgeValue, allowed, allowKind, allowValue, source, sourceUrl, hashToken },
 ) {
   const li = document.createElement("li");
   if (cls) li.className = cls;
@@ -868,6 +1379,16 @@ function appendDetailRow(
     badgeSpan.className = "badge";
     badgeSpan.textContent = badgeValue;
     li.append(badgeSpan);
+  }
+  if (hashToken) {
+    const code = document.createElement("code");
+    code.className = "hash";
+    code.title = "sha256 token (click to copy)";
+    code.textContent = hashToken;
+    code.addEventListener("click", () => {
+      navigator.clipboard?.writeText?.(hashToken);
+    });
+    li.append(code);
   }
   if (source != null) {
     const details = document.createElement("details");
@@ -1000,7 +1521,7 @@ function renderDetail(view, events, inlineAllows, exceptions) {
     el.append(li);
     return;
   }
-  if (view === "net") {
+  if (view === "net" || view === "network-blocked") {
     for (const row of rows) {
       const badge =
         `${row.type ?? ""}${row.status ? ` \u2192 ${row.status}` : " \u2192 \u2026"}` +
@@ -1040,7 +1561,9 @@ function renderDetail(view, events, inlineAllows, exceptions) {
     let allowValue = null;
     if (row.action) {
       const alreadyAllowed =
-        row.action.kind === "origin" ? false : allowedSet.has(row.action.value);
+        row.action.kind === "origin"
+          ? false
+          : allowedSet.has(canonicalAllowKey(row.action.value));
       if (alreadyAllowed) {
         allowKind = "";
       } else {
@@ -1063,6 +1586,7 @@ function renderDetail(view, events, inlineAllows, exceptions) {
             ? row.raw ?? null
             : null,
       sourceUrl: row.url && !isInline ? row.url : null,
+      hashToken: isInline && row.hash ? row.hash : null,
     });
   }
 }
@@ -1147,16 +1671,10 @@ function renderActivity(events) {
   }
   const recent = events.slice(-8).reverse();
   for (const e of recent) {
-    const what =
-      e.kind === "csp-violation"
-        ? e.reason ?? "violation"
-        : e.kind === "script-element"
-          ? `${KIND_LABELS[e.kind] ?? e.kind} (${e.category ?? "?"})${
-              e.action === "removed" ? " \u2014 removed" : ""
-            }: ${e.snippet ?? e.url ?? ""}`
-          : `${KIND_LABELS[e.kind] ?? e.kind}${e.url ? `: ${e.url}` : ""}`;
+    const what = activityLabel(e);
     const li = document.createElement("li");
     if (e.action === "blocked" || e.action === "removed") li.className = e.action;
+    if (e.kind === "net" && isNetworkBlockEvent(e)) li.className = "blocked";
     li.title = what;
     const time = document.createElement("time");
     time.textContent = fmtTime(e.ts);
@@ -1165,6 +1683,16 @@ function renderActivity(events) {
     line.className = "line";
     line.textContent = what;
     li.append(time, rawText, line);
+    if (e.hash) {
+      const code = document.createElement("code");
+      code.className = "hash";
+      code.title = "sha256 token (click to copy)";
+      code.textContent = ` [${e.hash}]`;
+      code.addEventListener("click", () => {
+        navigator.clipboard?.writeText?.(e.hash);
+      });
+      li.append(code);
+    }
     els.activity.append(li);
   }
 }
@@ -1178,10 +1706,26 @@ async function loadActivity() {
   lastStats = res.stats ?? null;
   requestAnimationFrame(() => {
     renderInventory(res.stats);
-    renderActivity(lastEvents);
+    renderActivity(activityStream());
     if (lastFlags) renderFlagControls(lastFlags, lastStats);
+    // The live per-directive / per-network blocked counts live in the stats
+    // ledger, so the resource rows are re-rendered once it arrives.
+    renderResourceControls(lastResourceModes, lastResourceAllows, lastStats);
+    renderResourcePosture(lastResourceModes, lastResourceAllows);
     renderDetail(currentView, allEvents(), lastInlineAllows, lastExceptions);
   });
+}
+
+/**
+ * The activity feed mixes the observer ledger with the network ledger's
+ * blocked requests, so a CSP violation ("CSP - img-src") and a network-level
+ * block ("network - prefetch") sit next to each other without being
+ * confused. Both sources are timestamped, so the merge stays chronological.
+ * @returns {object[]}
+ */
+function activityStream() {
+  const blocked = lastNetEvents.filter((e) => isNetworkBlockEvent(e));
+  return [...lastEvents, ...blocked].sort((a, b) => (a.ts ?? 0) - (b.ts ?? 0));
 }
 
 // ---------------------------------------------------------------------------
@@ -1195,6 +1739,8 @@ if (!ctx) {
   host = null;
   els.origin.textContent = "no http(s) page";
   els.summary.textContent = "Open an http(s) page to inspect it.";
+  els.resourcePosture.textContent =
+    "Resource policies: open an http(s) page to configure them for that site.";
   els.reload.disabled = true;
   els.pause.disabled = true;
   els.allowTab.disabled = true;

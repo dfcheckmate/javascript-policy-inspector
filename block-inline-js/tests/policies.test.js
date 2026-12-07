@@ -7,12 +7,17 @@ import {
   MODES,
   POLICY_SUMMARY,
   composeHeader,
+  composeExecutionPlanFromFlags,
+  composeDomFiltersFromFlags,
   composePolicy,
   composePolicyFromFlags,
+  composeResourceParts,
   isMode,
   normalizeOrigin,
+  resourcePolicyNeedsScriptPosture,
 } from "../lib/policies.js";
 import { PRESETS, makeFlags } from "../lib/flags.js";
+import { RESOURCE_DIRECTIVES } from "../lib/directives.js";
 import {
   RULE_BANDS,
   buildRule,
@@ -323,4 +328,252 @@ test("composePolicy ≡ composePolicyFromFlags(preset) for equal allowances", ()
       mode,
     );
   }
+});
+
+test("composeDomFiltersFromFlags returns null for observation bundle", () => {
+  assert.equal(composeDomFiltersFromFlags(makeFlags()), null);
+});
+
+test("composeDomFiltersFromFlags returns null for Tier-1/2 only bundle", () => {
+  const f = makeFlags({ blockExternalScripts: true, blockThirdPartyScripts: true });
+  assert.equal(composeDomFiltersFromFlags(f), null);
+});
+
+test("composeDomFiltersFromFlags emits import-map for blockImportMaps", () => {
+  const f = makeFlags({ blockImportMaps: true });
+  assert.deepEqual(composeDomFiltersFromFlags(f), ["import-map"]);
+});
+
+test("composeDomFiltersFromFlags emits speculation-rules for blockSpeculationRules", () => {
+  const f = makeFlags({ blockSpeculationRules: true });
+  assert.deepEqual(composeDomFiltersFromFlags(f), ["speculation-rules"]);
+});
+
+test("composeDomFiltersFromFlags emits json-ld and json-data for both", () => {
+  const f = makeFlags({ blockJsonLd: true, blockJsonData: true });
+  assert.deepEqual(composeDomFiltersFromFlags(f), ["json-ld", "json-data"]);
+});
+
+test("composeDomFiltersFromFlags emits all four Tier-3 categories", () => {
+  const f = makeFlags({ blockImportMaps: true, blockSpeculationRules: true, blockJsonLd: true, blockJsonData: true });
+  const result = composeDomFiltersFromFlags(f);
+  assert.deepEqual(result.sort(), ["import-map", "json-data", "json-ld", "speculation-rules"].sort());
+});
+
+test("composeExecutionPlanFromFlags returns dual-arm plan with both arms", () => {
+  const base = makeFlags({ blockClassicScripts: true, blockModuleScripts: true, blockJsonLd: true });
+  const plan = composeExecutionPlanFromFlags(base);
+  assert.equal(typeof plan.csp, "string");
+  assert.ok(plan.csp.includes("script-src"));
+  assert.deepEqual(plan.domFilters, ["json-ld"]);
+  assert.deepEqual(plan.autoEnabled, []);
+});
+
+test("composeExecutionPlanFromFlags: Tier-3-only bundle has null CSP + non-null domFilters", () => {
+  const f = makeFlags({ blockJsonLd: true, blockJsonData: true });
+  const plan = composeExecutionPlanFromFlags(f);
+  assert.equal(plan.csp, null);
+  assert.deepEqual(plan.domFilters, ["json-ld", "json-data"]);
+  assert.deepEqual(plan.autoEnabled, []);
+});
+
+test("composeExecutionPlanFromFlags: import-maps auto-enables module base + emits domFilters", () => {
+  const f = makeFlags({ blockImportMaps: true });
+  const plan = composeExecutionPlanFromFlags(f);
+  assert.equal(typeof plan.csp, "string");
+  assert.ok(plan.csp.includes("script-src"));
+  assert.deepEqual(plan.domFilters, ["import-map"]);
+  assert.deepEqual(plan.autoEnabled.sort(), ["blockClassicScripts", "blockModuleScripts"]);
+});
+
+test("composeExecutionPlanFromFlags: mixed bundle has both arms", () => {
+  const f = makeFlags({ blockExternalScripts: true, blockImportMaps: true, blockJsonLd: true });
+  const plan = composeExecutionPlanFromFlags(f);
+  assert.equal(typeof plan.csp, "string");
+  assert.deepEqual(plan.domFilters.sort(), ["import-map", "json-ld"]);
+});
+
+test("composeExecutionPlanFromFlags: observation bundle is all-null/empty", () => {
+  const plan = composeExecutionPlanFromFlags(makeFlags());
+  assert.equal(plan.csp, null);
+  assert.equal(plan.domFilters, null);
+  assert.deepEqual(plan.autoEnabled, []);
+});
+
+
+// ---------------------------------------------------------------------------
+// resource-type directives (img-src, connect-src, …)
+// ---------------------------------------------------------------------------
+
+const SCRIPT_POSTURE = makeFlags({
+  blockClassicScripts: true,
+  blockModuleScripts: true,
+  blockThirdPartyScripts: true,
+});
+
+test("resource policies are omitted entirely when no mode is set", () => {
+  const csp = composePolicyFromFlags(SCRIPT_POSTURE, {}, { modes: {}, allows: {} });
+  assert.equal(csp, FIRST_PARTY_CSP);
+});
+
+test("a resource-only policy emits no default-src and no script directive", () => {
+  const csp = composePolicyFromFlags(
+    makeFlags(),
+    {},
+    { modes: { "img-src": "block" }, allows: {} },
+  );
+  assert.equal(csp, "img-src 'none'");
+  assert.equal(csp.includes("script-src"), false);
+  assert.equal(csp.includes("default-src"), false);
+});
+
+test("resource directives are emitted once each, in registry order", () => {
+  const modes = {};
+  for (const def of RESOURCE_DIRECTIVES) modes[def.key] = "block";
+  const csp = composePolicyFromFlags(SCRIPT_POSTURE, {}, { modes, allows: {} });
+  const parts = csp.split("; ").map((s) => s.split(" ")[0]);
+  const scriptArm = ["script-src", "script-src-attr", "object-src", "base-uri"];
+  assert.deepEqual(parts.slice(0, 4), scriptArm);
+  // every resource directive exactly once, registry order, default-src last
+  const resourceParts = parts.slice(4);
+  assert.deepEqual(resourceParts, RESOURCE_DIRECTIVES.map((d) => d.key));
+  assert.equal(new Set(parts).size, parts.length);
+});
+
+test("block mode emits 'none', third-party emits 'self'", () => {
+  const csp = composePolicyFromFlags(
+    SCRIPT_POSTURE,
+    {},
+    { modes: { "img-src": "block", "font-src": "thirdParty" }, allows: {} },
+  );
+  assert.ok(csp.includes("img-src 'none'"));
+  assert.ok(csp.includes("font-src 'self'"));
+});
+
+test("allow mode omits the directive (never emits '*')", () => {
+  const csp = composePolicyFromFlags(
+    SCRIPT_POSTURE,
+    {},
+    { modes: { "img-src": "allow", "font-src": "block" }, allows: {} },
+  );
+  assert.equal(csp.includes("img-src"), false);
+  assert.equal(csp.includes("*"), false);
+});
+
+test("per-directive allowlist origins are appended to the source list", () => {
+  const csp = composePolicyFromFlags(
+    SCRIPT_POSTURE,
+    {},
+    {
+      modes: { "img-src": "thirdParty" },
+      allows: { "img-src": ["https://cdn.example.com"] },
+    },
+  );
+  assert.ok(csp.includes("img-src 'self' https://cdn.example.com"));
+});
+
+test("allowlist origins are scoped to their own directive", () => {
+  const csp = composePolicyFromFlags(
+    SCRIPT_POSTURE,
+    {},
+    {
+      modes: { "img-src": "thirdParty", "font-src": "thirdParty" },
+      allows: { "img-src": ["https://cdn.example.com"] },
+    },
+  );
+  const fontPart = csp.split("; ").find((s) => s.startsWith("font-src"));
+  assert.equal(fontPart, "font-src 'self'");
+});
+
+test("style-src third-party keeps 'unsafe-inline' but no other directive does", () => {
+  const csp = composePolicyFromFlags(
+    SCRIPT_POSTURE,
+    {},
+    { modes: { "style-src": "thirdParty", "img-src": "thirdParty" }, allows: {} },
+  );
+  assert.ok(csp.includes("style-src 'self' 'unsafe-inline'"));
+  // 'unsafe-inline' must never leak into the script arm
+  const scriptPart = csp.split("; ").find((s) => s.startsWith("script-src "));
+  assert.equal(scriptPart.includes("unsafe-inline"), false);
+  assert.equal(csp.split("; ").find((s) => s.startsWith("img-src")), "img-src 'self'");
+});
+
+test("default-src is emitted last and only with an explicit script-src", () => {
+  const modes = { "default-src": "block" };
+  const withScript = composePolicyFromFlags(SCRIPT_POSTURE, {}, { modes, allows: {} });
+  const parts = withScript.split("; ");
+  assert.equal(parts[parts.length - 1], "default-src 'none'");
+  assert.ok(withScript.includes("script-src 'self'"));
+
+  const withoutScript = composePolicyFromFlags(makeFlags(), {}, { modes, allows: {} });
+  assert.equal(withoutScript, null);
+});
+
+test("default-src without a script posture produces a warning", () => {
+  const { parts, warnings } = composeResourceParts(
+    { modes: { "default-src": "block" }, allows: {} },
+    { hasScriptSrc: false },
+  );
+  assert.deepEqual(parts, []);
+  assert.equal(warnings.length, 1);
+  assert.ok(warnings[0].includes("default-src"));
+});
+
+test("resourcePolicyNeedsScriptPosture is true only for a restricted default-src", () => {
+  assert.equal(resourcePolicyNeedsScriptPosture({ modes: { "default-src": "block" } }), true);
+  assert.equal(resourcePolicyNeedsScriptPosture({ modes: { "default-src": "thirdParty" } }), true);
+  assert.equal(resourcePolicyNeedsScriptPosture({ modes: { "default-src": "allow" } }), false);
+  assert.equal(resourcePolicyNeedsScriptPosture({ modes: { "img-src": "block" } }), false);
+  assert.equal(resourcePolicyNeedsScriptPosture({}), false);
+  assert.equal(resourcePolicyNeedsScriptPosture(null), false);
+});
+
+test("script-src 'none' stays authoritative: worker-src 'self' is downgraded", () => {
+  const noScripts = makeFlags({
+    blockClassicScripts: true,
+    blockModuleScripts: true,
+    blockExternalScripts: true,
+  });
+  const { parts, warnings } = composeResourceParts(
+    { modes: { "worker-src": "thirdParty" }, allows: {} },
+    { hasScriptSrc: true, scriptHead: "'none'" },
+  );
+  assert.deepEqual(parts, ["worker-src 'none'"]);
+  assert.equal(warnings.length, 1);
+  assert.ok(warnings[0].includes("worker-src"));
+});
+
+test("worker-src 'self' survives under a 'self' script posture", () => {
+  const { parts, warnings } = composeResourceParts(
+    { modes: { "worker-src": "thirdParty" }, allows: {} },
+    { hasScriptSrc: true, scriptHead: "'self'" },
+  );
+  assert.deepEqual(parts, ["worker-src 'self'"]);
+  assert.deepEqual(warnings, []);
+});
+
+test("composeExecutionPlanFromFlags surfaces resource warnings", () => {
+  const noScripts = makeFlags({
+    blockClassicScripts: true,
+    blockModuleScripts: true,
+    blockExternalScripts: true,
+  });
+  const plan = composeExecutionPlanFromFlags(
+    noScripts,
+    {},
+    { modes: { "worker-src": "thirdParty" }, allows: {} },
+  );
+  assert.ok(plan.csp.includes("worker-src 'none'"));
+  assert.equal(plan.warnings.length, 1);
+});
+
+test("composeExecutionPlanFromFlags keeps script posture untouched by resources", () => {
+  const plan = composeExecutionPlanFromFlags(
+    SCRIPT_POSTURE,
+    {},
+    { modes: { "img-src": "block" }, allows: {} },
+  );
+  assert.ok(plan.csp.startsWith("script-src 'self'; script-src-attr 'none'"));
+  assert.ok(plan.csp.includes("img-src 'none'"));
+  assert.deepEqual(plan.warnings, []);
 });

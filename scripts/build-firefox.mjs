@@ -86,6 +86,7 @@ const sharedSkip = new Set([
   "manifest.json",
   "manifest.firefox.json",
   "service-worker.bundled.js",
+  "scripts",
 ]);
 
 function emitDist(dir, extraSkip = []) {
@@ -95,6 +96,8 @@ function emitDist(dir, extraSkip = []) {
   const skip = new Set([...sharedSkip, ...extraSkip]);
   for (const entry of fs.readdirSync(srcDir)) {
     if (skip.has(entry)) continue;
+    // Dotfiles (.DS_Store, .gitkeep, …) are never part of a shipped build.
+    if (entry.startsWith(".")) continue;
     const src = path.join(srcDir, entry);
     const dst = path.join(dir, entry);
     if (fs.statSync(src).isDirectory()) {

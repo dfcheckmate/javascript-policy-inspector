@@ -74,6 +74,34 @@ button:disabled { cursor: default; opacity: 0.5; }
   font-size: 11px;
 }
 
+/* Resource posture readout — sits under the script summary so a site with
+   resource restrictions never reads as "nothing is configured". */
+.posture {
+  margin: 0 0 10px;
+  color: #858585;
+  font-size: 11px;
+}
+
+.posture.active {
+  color: #a7f3d0;
+}
+
+/* Chip inside the "Resource policies" disclosure summary. */
+.summary-chip {
+  margin-left: 4px;
+  padding: 1px 5px;
+  border: 1px solid #404040;
+  border-radius: 8px;
+  color: #858585;
+  font-size: 10px;
+}
+
+.summary-chip.active {
+  border-color: #065f46;
+  background: #022c22;
+  color: #a7f3d0;
+}
+
 h2 {
   font-size: 13px;
   margin: 16px 0 8px;
@@ -181,6 +209,85 @@ button.active {
 }
 
 #exc-list li button { color: #6ee7b7; }
+
+/* --- allowed script hashes (manual per-hash allowances) --- */
+
+#allow-hash-form {
+  display: flex;
+  gap: 6px;
+}
+
+#allow-hash-form input,
+#allow-hash-form select {
+  border: 1px solid #404040;
+  border-radius: 6px;
+  padding: 6px;
+  background: #262626;
+  color: #e0e0e0;
+  font-family: Menlo, Consolas, monospace;
+  font-size: 11px;
+}
+
+#allow-hash-form input {
+  flex: 1;
+  min-width: 0;
+}
+
+#allow-hash-form button {
+  width: auto;
+  padding: 6px 10px;
+  font-size: 11px;
+}
+
+#allow-hash-list {
+  list-style: none;
+  margin: 8px 0 0;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+#allow-hash-list li {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  background: #451a03;
+  border: 1px solid #b45309;
+  color: #fde68a;
+  border-radius: 999px;
+  padding: 1px 4px 1px 8px;
+  font-size: 11px;
+  font-family: Menlo, Consolas, monospace;
+  max-width: 100%;
+}
+
+#allow-hash-list li code.hash {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: copy;
+}
+
+#allow-hash-list li .hash-kind {
+  font-size: 9px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: #fbbf24;
+  background: #78350f;
+  border-radius: 999px;
+  padding: 0 5px;
+}
+
+#allow-hash-list li button { color: #fcd34d; }
+
+code.hash {
+  font-family: Menlo, Consolas, monospace;
+  font-size: 10px;
+  color: #fbbf24;
+  cursor: copy;
+  word-break: break-all;
+}
 
 .detail {
   list-style: none;
@@ -381,6 +488,155 @@ pre.code {
   background: #022c22;
   color: #a7f3d0;
   font-size: 11px;
+}
+
+/* --- resource policies (non-script resource types) --- */
+
+#resources {
+  margin-bottom: 6px;
+}
+
+#resources summary {
+  font-size: 11px;
+  color: #a3a3a3;
+  cursor: pointer;
+}
+
+#resource-controls {
+  padding-top: 4px;
+}
+
+.res-header {
+  margin: 10px 0 4px;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: #a3a3a3;
+}
+
+.res-row {
+  border-top: 1px solid #333333;
+  padding: 6px 0;
+}
+
+.res-head {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+}
+
+.res-head .res-name {
+  font-family: Menlo, Consolas, monospace;
+  font-size: 12px;
+  color: #ffffff;
+}
+
+.res-head .res-label {
+  flex: 1;
+  font-size: 11px;
+  color: #a3a3a3;
+}
+
+.res-head .res-count {
+  font-size: 10px;
+  padding: 1px 6px;
+  border: 1px solid #404040;
+  border-radius: 999px;
+  color: #a3a3a3;
+}
+
+.res-head .res-count.hot {
+  color: #fbbf24;
+  border-color: #b45309;
+}
+
+.res-modes {
+  display: flex;
+  gap: 4px;
+  margin-top: 4px;
+}
+
+.res-modes .res-mode {
+  width: auto;
+  flex: 1;
+  padding: 4px 0;
+  font-size: 10px;
+}
+
+.res-modes .res-mode.active {
+  background: #451a03;
+  border-color: #d97706;
+  color: #fef3c7;
+}
+
+.res-hint {
+  margin: 4px 0 0;
+  font-size: 10px;
+  color: #858585;
+}
+
+.res-allow {
+  margin-top: 6px;
+}
+
+.res-allow-list {
+  list-style: none;
+  margin: 0 0 4px;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.res-allow-list li {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  background: #451a03;
+  border: 1px solid #b45309;
+  color: #fde68a;
+  border-radius: 999px;
+  padding: 1px 4px 1px 8px;
+  font-size: 10px;
+  font-family: Menlo, Consolas, monospace;
+  max-width: 100%;
+}
+
+.res-allow-list li code.hash {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: copy;
+}
+
+.res-allow-list li button {
+  width: auto;
+  padding: 0 4px;
+  font-size: 11px;
+  color: #fcd34d;
+}
+
+.res-allow-form {
+  display: flex;
+  gap: 6px;
+}
+
+.res-allow-form input {
+  flex: 1;
+  min-width: 0;
+  border: 1px solid #404040;
+  border-radius: 6px;
+  padding: 4px 6px;
+  background: #262626;
+  color: #e0e0e0;
+  font-family: Menlo, Consolas, monospace;
+  font-size: 10px;
+}
+
+.res-allow-form button {
+  width: auto;
+  padding: 4px 10px;
+  font-size: 10px;
 }
 
 /* --- mode readout --- */

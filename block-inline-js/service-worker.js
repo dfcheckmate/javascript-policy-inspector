@@ -1,22 +1,36 @@
 import {
+  composeExecutionPlanFromFlags,
   composePolicyFromFlags,
   normalizeOrigin,
+  resourcePolicyNeedsScriptPosture,
 } from "./lib/policies.js";
 import {
   DEFAULT_POLICY,
   MODES,
+  enforceInlineBase,
   isFlags,
   makeFlags,
   migrateLegacyModes,
   modeForFlags,
   presetFor,
 } from "./lib/flags.js";
-import { computeStats } from "./lib/stats.js";
+import { computeStats, mergeNetworkStats } from "./lib/stats.js";
 import {
   RULE_BANDS,
+  allocatedNetworkRuleIds,
+  buildNetworkBlockRule,
   buildRule,
   ruleIdFor,
 } from "./lib/rules.js";
+import {
+  DIRECTIVE_KEYS,
+  NETWORK_KEY_NAMES,
+  RESOURCE_KEYS,
+  normalizeResourceAllows,
+  normalizeResourceModes,
+  sanitizeResourceAllows,
+  sanitizeResourceModes,
+} from "./lib/directives.js";
 import { normalizeHostForRule } from "./lib/host.js";
 import {
   CONTAINER_DIGEST_RE,
@@ -29,6 +43,8 @@ const SITE_MODES_KEY = "siteModes"; // v1 store: read-only, migrated once
 const EXCEPTIONS_KEY = "siteExceptions";
 const INLINE_ALLOWS_KEY = "siteInlineAllows";
 const CONTAINER_ALLOWS_KEY = "siteContainerAllows"; // { [host]: [hexDigest] }
+const RESOURCE_POLICIES_KEY = "siteResourcePolicies"; // { [host]: { [directive]: mode } }
+const RESOURCE_ALLOWS_KEY = "siteResourceAllows"; // { [host]: { [directive]: [origin] } }
 const PAUSED_KEY = "pausedUntil";
 const OVERRIDES_KEY = "tabOverrides";
 const BADGE_COLOR = "#b45309";
@@ -88,10 +104,16 @@ function flagsForHost(policies, hostKey) {
   return isFlags(policies[hostKey]) ? policies[hostKey] : DEFAULT_POLICY;
 }
 
-/** True when the bundle deploys a CSP rule (observational bundles don't). */
-function hasCsp(flags) {
+/**
+ * True when the bundle deploys a CSP rule (observational bundles don't).
+ * A host can also be enforced by its resource policies alone, so the
+ * optional resource bundle is part of the question.
+ * @param {object} flags
+ * @param {{modes?: object, allows?: object} | null} [resources]
+ */
+function hasCsp(flags, resources = null) {
   try {
-    return composePolicyFromFlags(flags) !== null;
+    return composePolicyFromFlags(flags, {}, resources) !== null;
   } catch {
     // stored bundle is unexpressible — never enforce, never crash
     return false;
@@ -101,6 +123,8 @@ function hasCsp(flags) {
 const getExceptions = () => getStore(EXCEPTIONS_KEY);
 const getInlineAllows = () => getStore(INLINE_ALLOWS_KEY);
 const getContainerAllows = () => getStore(CONTAINER_ALLOWS_KEY);
+const getResourcePolicies = () => getStore(RESOURCE_POLICIES_KEY);
+const getResourceAllows = () => getStore(RESOURCE_ALLOWS_KEY);
 const getPaused = () => getStore(PAUSED_KEY);
 
 /** Host storage keys are always stored in canonical (eTLD+1) form. */
@@ -111,13 +135,45 @@ const canon = (host) => normalizeHostForRule(host);
 // ---------------------------------------------------------------------------
 
 /**
- * Computes the list of enforced hosts (policy bundles with a deployable CSP),
+ * Canonicalises a per-host resource store: every key is folded to its
+ * eTLD+1 form and every value is sanitised, so a corrupt store can never
+ * break rule reconciliation (it degrades to "no restriction").
+ *
+ * @param {object} raw `{ [host]: value }`
+ * @param {boolean} [isAllowlist] true to sanitise allowlists instead of modes
+ * @returns {object} `{ [canonicalHost]: value }`
+ */
+function canonicalResourceStore(raw, isAllowlist = false) {
+  const out = {};
+  for (const [key, value] of Object.entries(raw ?? {})) {
+    const host = normalizeHostForRule(key);
+    if (!host) continue;
+    const clean = isAllowlist
+      ? sanitizeResourceAllows(value)
+      : sanitizeResourceModes(value);
+    if (Object.keys(clean).length === 0) continue;
+    out[host] = clean;
+  }
+  return out;
+}
+
+/**
+ * Computes the list of enforced hosts (policy bundles with a deployable CSP,
+ * plus hosts whose resource policies produce at least one CSP directive),
  * normalised and de-duplicated, then sorts them so linear-probe ID allocation
  * is identical across every restart and sync — no allocation table needs to
  * be persisted.
- * @returns {{host: string, flags: object}[]} sorted, de-duplicated
+ *
+ * Network-only keys (prefetch/ping) never produce a CSP directive, so they
+ * are handled by the DNR arm and do not create a header rule here.
+ *
+ * @returns {{host: string, flags: object, resources: object}[]} sorted, de-duplicated
  */
-function computeEffectiveHosts(policies) {
+function computeEffectiveHosts(
+  policies,
+  resourcePolicies = {},
+  resourceAllows = {},
+) {
   const byHost = new Map();
   for (const raw of Object.keys(policies)) {
     const h = normalizeHostForRule(raw);
@@ -131,9 +187,44 @@ function computeEffectiveHosts(policies) {
     }
     if (enforced) byHost.set(h, policies[raw]);
   }
+  // Resource-only hosts: no script posture, but the resource directives still
+  // need a header rule of their own.
+  for (const [host, modes] of Object.entries(resourcePolicies)) {
+    if (byHost.has(host)) continue;
+    const hasDirective = DIRECTIVE_KEYS.some((key) => modes[key]);
+    if (!hasDirective) continue;
+    byHost.set(host, DEFAULT_POLICY);
+  }
   return [...byHost.entries()]
-    .map(([host, flags]) => ({ host, flags }))
+    .map(([host, flags]) => ({
+      host,
+      flags,
+      resources: {
+        modes: resourcePolicies[host] ?? {},
+        allows: resourceAllows[host] ?? {},
+      },
+    }))
     .sort((a, b) => (a.host < b.host ? -1 : a.host > b.host ? 1 : 0));
+}
+
+/**
+ * Hosts that carry at least one network-level (declarativeNetRequest) block
+ * mode. These need no CSP header rule — only `block` rules.
+ *
+ * @param {object} resourcePolicies canonical `{ [host]: { [key]: mode } }`
+ * @returns {{host: string, modes: object}[]} sorted, de-duplicated
+ */
+function computeNetworkHosts(resourcePolicies) {
+  const out = [];
+  for (const [host, modes] of Object.entries(resourcePolicies)) {
+    const netModes = {};
+    for (const key of NETWORK_KEY_NAMES) {
+      if (modes[key]) netModes[key] = modes[key];
+    }
+    if (Object.keys(netModes).length === 0) continue;
+    out.push({ host, modes: netModes });
+  }
+  return out.sort((a, b) => (a.host < b.host ? -1 : a.host > b.host ? 1 : 0));
 }
 
 /**
@@ -202,15 +293,26 @@ async function hostResolverForTab(tabId) {
     return null;
   }
   if (!host) return null;
-  const [policies, exceptions, inlineAllows] = await Promise.all([
-    getSitePolicies(),
-    getExceptions(),
-    getInlineAllows(),
-  ]);
+  const [policies, exceptions, inlineAllows, resourcePolicies, resourceAllows] =
+    await Promise.all([
+      getSitePolicies(),
+      getExceptions(),
+      getInlineAllows(),
+      getResourcePolicies().then((r) => canonicalResourceStore(r)),
+      getResourceAllows().then((r) => canonicalResourceStore(r, true)),
+    ]);
   const hostKey = canon(host);
   const flags = flagsForHost(policies, hostKey);
-  if (!hasCsp(flags)) return null;
-  const effective = computeEffectiveHosts({ ...policies, [hostKey]: flags });
+  const resources = {
+    modes: resourcePolicies[hostKey] ?? {},
+    allows: resourceAllows[hostKey] ?? {},
+  };
+  if (!hasCsp(flags, resources)) return null;
+  const effective = computeEffectiveHosts(
+    { ...policies, [hostKey]: flags },
+    resourcePolicies,
+    resourceAllows,
+  );
   const id = allocatedRuleIds(effective).get(hostKey);
   if (id === undefined) return null;
   return {
@@ -222,6 +324,7 @@ async function hostResolverForTab(tabId) {
       scriptHashes: inlineAllows[hostKey]?.scripts ?? [],
       attrHashes: inlineAllows[hostKey]?.attrs ?? [],
     },
+    resources,
   };
 }
 
@@ -237,6 +340,7 @@ async function patchHostOverrides(resolver, excludedTabIds) {
     resolver.allows,
     resolver.id,
     excludedTabIds,
+    resolver.resources ?? null,
   );
   await chrome.declarativeNetRequest.updateDynamicRules({
     removeRuleIds: [resolver.id],
@@ -297,11 +401,18 @@ async function toggleTabOverride(tabId) {
  */
 async function ingestEvents(tabId, incoming) {
   const key = eventsKey(tabId);
-  const stored = await chrome.storage.session.get(key);
+  const stored = await chrome.storage.session.get([key, netKey(tabId)]);
   const merged = (stored[key] ?? []).concat(incoming).slice(-MAX_EVENTS_PER_TAB);
+  // The network ledger lives in its own key: merging it here keeps the
+  // network-level blocks inside the same `blocked` total without ever
+  // dropping them when new observer events arrive.
+  const stats = mergeNetworkStats(
+    computeStats(merged),
+    stored[netKey(tabId)] ?? [],
+  );
   await chrome.storage.session.set({
     [key]: merged,
-    [statsKey(tabId)]: computeStats(merged),
+    [statsKey(tabId)]: stats,
   });
   refreshBadgeDebounced();
 }
@@ -356,8 +467,9 @@ async function flushNet(tabId) {
     const merged = (stored[key] ?? [])
       .concat(buf.entries)
       .slice(-MAX_NET_PER_TAB);
-    const stats = stored[statsKey(tabId)] ?? {};
-    stats.netRequests = merged.length;
+    // Re-derive the network counters from the whole ledger: merging is
+    // idempotent, so a flush can never double count a blocked request.
+    const stats = mergeNetworkStats(stored[statsKey(tabId)] ?? {}, merged);
     await chrome.storage.session.set({
       [key]: merged,
       [statsKey(tabId)]: stats,
@@ -428,28 +540,50 @@ function normalizeRuleList(result) {
  * Strategy: wipe every rule in the site-policy band, then rebuild from
  * stored state — policy SWITCHES must take effect, so no diffing.
  *
+ * Two arms are reconciled here:
+ *  1. the CSP arm — one `modifyHeaders` rule per enforced host, appending
+ *     the site's composed policy (script posture + resource directives);
+ *  2. the network arm — one `block` rule per (host, network key) for the
+ *     request types CSP has no directive for (prefetch, ping).
+ *
  * Paused hosts are skipped until their pause expires; expired pauses are
  * pruned lazily here so a lost alarm can never wedge a host forever, and the
  * pre-pause flag bundle is restored (snapshotted at pause time).
  */
 async function syncRules() {
   try {
-    const [policies, exceptions, inlineAllows, paused] = await Promise.all([
+    const [
+      policies,
+      exceptions,
+      inlineAllows,
+      paused,
+      rawResourcePolicies,
+      rawResourceAllows,
+    ] = await Promise.all([
       getSitePolicies(),
       getExceptions(),
       getInlineAllows(),
       getPaused(),
+      getResourcePolicies(),
+      getResourceAllows(),
     ]);
+    const resourcePolicies = canonicalResourceStore(rawResourcePolicies);
+    const resourceAllows = canonicalResourceStore(rawResourceAllows, true);
     const now = Date.now();
     let changed = false;
+    const pausedHosts = new Set();
     for (const [host, entry] of Object.entries(paused)) {
       // Legacy: pre-v0.3.6 entries stored a bare timestamp, and v1 pause
       // entries have no flags snapshot — default to observe on resume.
       const until = typeof entry === "number" ? entry : entry?.until;
       if (typeof until === "number" && until <= now) {
         policies[host] = entry?.flags ?? DEFAULT_POLICY;
+        if (entry?.resources) resourcePolicies[host] = entry.resources;
         delete paused[host];
         changed = true;
+      } else if (typeof until === "number") {
+        // Still paused: no rule (neither arm) may be deployed for this host.
+        pausedHosts.add(normalizeHostForRule(host));
       }
     }
     if (changed) {
@@ -458,7 +592,14 @@ async function syncRules() {
         [PAUSED_KEY]: paused,
       });
     }
-    const effectiveHosts = computeEffectiveHosts(policies);
+    const effectiveHosts = computeEffectiveHosts(
+      policies,
+      resourcePolicies,
+      resourceAllows,
+    ).filter(({ host }) => !pausedHosts.has(host));
+    const networkHosts = computeNetworkHosts(resourcePolicies).filter(
+      ({ host }) => !pausedHosts.has(host),
+    );
     const excludedTabIds = [...(await getOverrideTabs())];
     const ids = allocatedRuleIds(effectiveHosts);
     const rules = normalizeRuleList(
@@ -470,10 +611,13 @@ async function syncRules() {
           r.id >= RULE_BANDS.SITE_POLICY && r.id < RULE_BANDS.TAB_OVERRIDE,
       )
       .map((r) => r.id);
+    const removeNetworkIds = rules
+      .filter((r) => r.id >= RULE_BANDS.NETWORK_BLOCK)
+      .map((r) => r.id);
     // Collision-free: hosts are sorted, then each gets a unique slot via
     // linear probing inside the site-policy band (see allocatedRuleIds). No
     // host is ever dropped, so enforcement never silently fails.
-    const addRules = effectiveHosts.map(({ host, flags }) =>
+    const addRules = effectiveHosts.map(({ host, flags, resources }) =>
       buildRule(
         host,
         flags,
@@ -484,6 +628,7 @@ async function syncRules() {
         },
         ids.get(host),
         excludedTabIds,
+        resources,
       ),
     );
     if (removeRuleIds.length > 0 || addRules.length > 0) {
@@ -492,9 +637,52 @@ async function syncRules() {
         addRules,
       });
     }
+    await syncNetworkRules(networkHosts, removeNetworkIds);
     await refreshBadge();
   } catch (err) {
     console.error("[policy-inspector] syncRules failed:", err);
+  }
+}
+
+/**
+ * Reconciles the network-level arm: one `block` rule per (host, network key).
+ *
+ * Every rule is applied in its own `updateDynamicRules` call so a single
+ * unsupported resource type (e.g. `ping` on Chrome 101–103) can never
+ * reject the other rules or the CSP arm. The band is wiped first, then the
+ * rules are rebuilt from stored state.
+ *
+ * @param {{host: string, modes: object}[]} networkHosts sorted hosts
+ * @param {number[]} staleRuleIds ids of leftover network rules to remove
+ */
+async function syncNetworkRules(networkHosts, staleRuleIds = []) {
+  if (staleRuleIds.length > 0) {
+    try {
+      await chrome.declarativeNetRequest.updateDynamicRules({
+        removeRuleIds: staleRuleIds,
+      });
+    } catch (err) {
+      console.warn("[policy-inspector] network rule cleanup failed:", err);
+    }
+  }
+  const ids = allocatedNetworkRuleIds(networkHosts);
+  for (const { host, modes } of networkHosts) {
+    for (const [key, mode] of Object.entries(modes)) {
+      const id = ids.get(`${host}|${key}`);
+      try {
+        await chrome.declarativeNetRequest.updateDynamicRules({
+          removeRuleIds: [id],
+          addRules: [buildNetworkBlockRule(host, key, mode, id)],
+        });
+      } catch (err) {
+        // Unsupported resource type on this browser version — skip that rule
+        // only; every other rule (and the whole CSP arm) stays in place.
+        console.warn(
+          `[policy-inspector] network rule ${host}/${key} skipped:`,
+          err,
+        );
+      }
+    }
   }
 }
 
@@ -524,18 +712,28 @@ async function refreshBadge() {
       await setBadge("", BADGE_COLOR);
       return;
     }
-    const [policies, paused, overrides] = await Promise.all([
+    const [policies, paused, overrides, resourcePolicies] = await Promise.all([
       getSitePolicies(),
       getPaused(),
       getOverrideTabs(),
+      getResourcePolicies().then((r) => canonicalResourceStore(r)),
     ]);
     const key = canon(host);
     const flags = flagsForHost(policies, key);
     const isPaused = paused[key] != null;
     const isOverride = overrides.has(tabId);
 
-    const data = await chrome.storage.session.get(statsKey(tabId));
-    const blocked = computeStats(data[statsKey(tabId)] ?? []).blocked;
+    // Recompute the counters from the two ledgers so the badge always shows
+    // the current total (CSP violations + network-level blocks).
+    const ledger = await chrome.storage.session.get([
+      eventsKey(tabId),
+      netKey(tabId),
+    ]);
+    const stats = mergeNetworkStats(
+      computeStats(ledger[eventsKey(tabId)] ?? []),
+      ledger[netKey(tabId)] ?? [],
+    );
+    const blocked = stats.blocked;
 
     if (isPaused || isOverride) {
       // Amber when the site is unprotected so the user isn't misled into
@@ -543,7 +741,7 @@ async function refreshBadge() {
       await setBadge(blocked > 0 ? String(blocked) : "\u22C5", "#b45309");
       return;
     }
-    if (!hasCsp(flags)) {
+    if (!hasCsp(flags, { modes: resourcePolicies[key] ?? {} })) {
       await setBadge("", BADGE_COLOR);
       return;
     }
@@ -616,14 +814,26 @@ async function setSitePolicy(host, flags) {
 // temporary controls
 // ---------------------------------------------------------------------------
 
-/** Pauses enforcement for `host` for `ms`; resumes automatically. */
+/**
+ * Pauses enforcement for `host` for `ms`; resumes automatically.
+ *
+ * The pause suspends BOTH arms: the CSP header rule and the network-level
+ * block rules. The current bundles are snapshotted so an expired pause
+ * restores exactly what the user had, not a globally-changed default.
+ */
 async function pauseHost(host, ms) {
-  const [paused, policies] = await Promise.all([getPaused(), getSitePolicies()]);
+  const [paused, policies, resourcePolicies] = await Promise.all([
+    getPaused(),
+    getSitePolicies(),
+    getResourcePolicies(),
+  ]);
   const key = canon(host);
   const until = Date.now() + ms;
-  // Snapshot the current bundle so an expired pause restores exactly what the
-  // user had, not a globally-changed default.
-  paused[key] = { until, flags: flagsForHost(policies, key) };
+  paused[key] = {
+    until,
+    flags: flagsForHost(policies, key),
+    resources: resourcePolicies[key] ?? null,
+  };
   await chrome.storage.local.set({ [PAUSED_KEY]: paused });
   await chrome.alarms.create(`resume:${key}`, { when: until });
   await syncRules();
@@ -644,6 +854,119 @@ async function resumeHost(host) {
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name?.startsWith("resume:")) resumeHost(alarm.name.slice(7));
 });
+
+// ---------------------------------------------------------------------------
+// resource policies (per-host CSP directives + network-level blocks)
+// ---------------------------------------------------------------------------
+
+/**
+ * Stores a host's resource policies (tri-state per directive) and reconciles
+ * the rules. Unknown directives and unknown modes are rejected outright, so
+ * a typo can never silently disable a control.
+ *
+ * `default-src` is a *fallback*: on its own it would become the script
+ * policy. It is therefore only deployable next to an explicit `script-src`,
+ * so the classic+module pair is auto-enabled for hosts that have no script
+ * posture yet — and the auto-enable is reported back to the popup.
+ *
+ * @param {string} host
+ * @param {{[key: string]: "allow"|"thirdParty"|"block"}} modes
+ * @returns {Promise<{modes: object, autoEnabled: string[]}>}
+ */
+async function setResourcePolicies(host, modes) {
+  const key = canon(host);
+  const normalized = normalizeResourceModes(modes ?? {});
+  const store = await getResourcePolicies();
+  if (Object.keys(normalized).length === 0) delete store[key];
+  else store[key] = normalized;
+  await chrome.storage.local.set({ [RESOURCE_POLICIES_KEY]: store });
+  const autoEnabled = await ensureScriptPostureForResources(key, normalized);
+  await syncRules();
+  return { modes: normalized, autoEnabled };
+}
+
+/**
+ * Makes sure a host that wants a `default-src` restriction also has an
+ * explicit `script-src` to attach it to. Without one the restriction would
+ * be dropped (or silently become the script policy).
+ *
+ * @param {string} key canonical host key
+ * @param {object} modes the host's resource modes
+ * @returns {Promise<string[]>} the flags that had to be auto-enabled
+ */
+async function ensureScriptPostureForResources(key, modes) {
+  if (!resourcePolicyNeedsScriptPosture({ modes })) return [];
+  const policies = await getSitePolicies();
+  const current = flagsForHost(policies, key);
+  if (hasCsp(current)) return []; // an explicit script-src already exists
+  const autoEnabled = [];
+  if (!current.blockClassicScripts) autoEnabled.push("blockClassicScripts");
+  if (!current.blockModuleScripts) autoEnabled.push("blockModuleScripts");
+  const { flags } = enforceInlineBase({
+    ...current,
+    blockClassicScripts: true,
+    blockModuleScripts: true,
+  });
+  policies[key] = flags;
+  await chrome.storage.local.set({ [SITE_POLICIES_KEY]: policies });
+  return autoEnabled;
+}
+
+/**
+ * Allows one origin for one resource directive of a host (third-party mode
+ * only — in "block all" mode nothing is allowed, and the network-level keys
+ * have no origin list at all).
+ *
+ * @param {string} host
+ * @param {string} directive
+ * @param {string} origin http(s) origin
+ */
+async function addResourceAllow(host, directive, origin) {
+  const key = canon(host);
+  if (!RESOURCE_KEYS.includes(directive)) {
+    throw new Error(`unknown resource directive: ${String(directive)}`);
+  }
+  if (NETWORK_KEY_NAMES.includes(directive)) {
+    throw new Error(
+      `${directive} is a network-level block and has no origin allowlist`,
+    );
+  }
+  const normalized = normalizeOrigin(origin);
+  if (!normalized) {
+    throw new Error("origin must be http(s), e.g. https://cdn.example.com");
+  }
+  const all = await getResourceAllows();
+  const list = new Set(all[key]?.[directive] ?? []);
+  list.add(normalized);
+  all[key] = { ...(all[key] ?? {}), [directive]: [...list] };
+  await chrome.storage.local.set({ [RESOURCE_ALLOWS_KEY]: all });
+  await syncRules();
+  return all[key];
+}
+
+/**
+ * Removes one allowed origin from a host's directive allowlist.
+ *
+ * @param {string} host
+ * @param {string} directive
+ * @param {string} origin
+ */
+async function removeResourceAllow(host, directive, origin) {
+  const key = canon(host);
+  if (!RESOURCE_KEYS.includes(directive)) {
+    throw new Error(`unknown resource directive: ${String(directive)}`);
+  }
+  const all = await getResourceAllows();
+  const list = (all[key]?.[directive] ?? []).filter((o) => o !== origin);
+  const next = { ...(all[key] ?? {}) };
+  if (list.length > 0) next[directive] = list;
+  else delete next[directive];
+  if (Object.keys(next).length > 0) all[key] = next;
+  else delete all[key];
+  await chrome.storage.local.set({ [RESOURCE_ALLOWS_KEY]: all });
+  await syncRules();
+  return all[key] ?? {};
+}
 
 // ---------------------------------------------------------------------------
 // exceptions (per-host allowed script origins)
@@ -686,6 +1009,20 @@ async function addInlineAllow(host, kind, hash) {
   const entry = all[key] ?? { scripts: [], attrs: [] };
   const list = kind === "attr" ? entry.attrs : entry.scripts;
   if (!list.includes(clean)) list.push(clean);
+  all[key] = entry;
+  await chrome.storage.local.set({ [INLINE_ALLOWS_KEY]: all });
+  await syncRules();
+  return entry;
+}
+
+/** Removes one stored inline hash token ("sha256-…") from a host's allowlist. */
+async function removeInlineAllow(host, kind, hash) {
+  const clean = String(hash).replace(/^attr-/, "");
+  const prop = kind === "attr" ? "attrs" : "scripts";
+  const all = await getInlineAllows();
+  const key = canon(host);
+  const entry = all[key] ?? { scripts: [], attrs: [] };
+  entry[prop] = (entry[prop] ?? []).filter((h) => h !== clean);
   all[key] = entry;
   await chrome.storage.local.set({ [INLINE_ALLOWS_KEY]: all });
   await syncRules();
@@ -773,22 +1110,33 @@ chrome.webNavigation.onCommitted.addListener(async (details) => {
 
 /**
  * Wipes every stored preference for one canonical host: flags bundle, legacy
- * mode, exceptions, inline allowances, container allowlists, and any pause.
+ * mode, exceptions, inline allowances, container allowlists, resource
+ * policies + their origin allowlists, and any pause.
  * After the wipe the host falls back to the observe default, so a policy that
  * broke a site can never wedge it. Rules are reconciled once at the end.
  * @param {string} host
  */
 async function clearSite(host) {
   const key = canon(host);
-  const [policies, legacyModes, exceptions, inlineAllows, containerAllows, paused] =
-    await Promise.all([
-      getSitePolicies(),
-      getStore(SITE_MODES_KEY),
-      getExceptions(),
-      getInlineAllows(),
-      getContainerAllows(),
-      getPaused(),
-    ]);
+  const [
+    policies,
+    legacyModes,
+    exceptions,
+    inlineAllows,
+    containerAllows,
+    paused,
+    resourcePolicies,
+    resourceAllows,
+  ] = await Promise.all([
+    getSitePolicies(),
+    getStore(SITE_MODES_KEY),
+    getExceptions(),
+    getInlineAllows(),
+    getContainerAllows(),
+    getPaused(),
+    getResourcePolicies(),
+    getResourceAllows(),
+  ]);
   let changed = false;
   for (const store of [
     policies,
@@ -797,6 +1145,8 @@ async function clearSite(host) {
     inlineAllows,
     containerAllows,
     paused,
+    resourcePolicies,
+    resourceAllows,
   ]) {
     if (key in store) {
       delete store[key];
@@ -811,6 +1161,8 @@ async function clearSite(host) {
       [INLINE_ALLOWS_KEY]: inlineAllows,
       [CONTAINER_ALLOWS_KEY]: containerAllows,
       [PAUSED_KEY]: paused,
+      [RESOURCE_POLICIES_KEY]: resourcePolicies,
+      [RESOURCE_ALLOWS_KEY]: resourceAllows,
     });
   }
   // A stale alarm would re-deploy the old bundle on expiry; kill it.
@@ -855,7 +1207,7 @@ function notifyStateChanged() {
 
 /**
  * Message hub for the popup and observer content scripts.
- * - {type:"get-state", host, tabId?}   -> {flags, mode, activeCsp, pausedUntil, tabOverride, exceptions, inlineAllows}
+ * - {type:"get-state", host, tabId?}   -> {flags, mode, activeCsp, pausedUntil, tabOverride, exceptions, inlineAllows, resourcePolicies, resourceAllows, warnings}
  * - {type:"set-mode", host, mode}      -> {ok:true}   (mode = preset name)
  * - {type:"set-policy", host, flags}   -> {ok:true}   (arbitrary flag bundle)
  * - {type:"obs-events", events}        -> {ok:true}  (tab from sender)
@@ -865,10 +1217,15 @@ function notifyStateChanged() {
  * - {type:"toggle-tab-override", tabId}-> {active}
  * - {type:"add-exception", host, origin}    -> {exceptions}
  * - {type:"remove-exception", host, origin}-> {exceptions}
- * - {type:"export-settings"}           -> {version:2, sitePolicies, siteExceptions, siteInlineAllows, siteContainerAllows}
- * - {type:"import-settings", data}     -> {ok:true} (accepts v1 siteModes + v2 sitePolicies)
+ * - {type:"add-inline-allow", host, kind, hash}    -> {inlineAllows}
+ * - {type:"remove-inline-allow", host, kind, hash} -> {inlineAllows}
+ * - {type:"export-settings"}           -> {version:3, sitePolicies, siteExceptions, siteInlineAllows, siteContainerAllows, siteResourcePolicies, siteResourceAllows}
+ * - {type:"import-settings", data}     -> {ok:true} (accepts v1 siteModes + v2 sitePolicies + v3 resource policies)
  * - {type:"add-container-allow", host, digest}    -> {containerAllows}
  * - {type:"remove-container-allow", host, digest} -> {containerAllows}
+ * - {type:"set-resource-policies", host, modes}   -> {ok:true, resourcePolicies, autoEnabled}
+ * - {type:"add-resource-allow", host, directive, origin}    -> {resourceAllows}
+ * - {type:"remove-resource-allow", host, directive, origin} -> {resourceAllows}
  * - {type:"clear-site", host} -> {ok:true} (revert host to observe default)
  * - {type:"clear-tab", tabId} -> {ok:true} (flush the tab's transient ledger)
  * - broadcast {type:"state-changed"} — fire-and-forget; popup re-hydrates
@@ -877,14 +1234,23 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   (async () => {
     switch (msg?.type) {
       case "get-state": {
-        const [policies, exceptions, inlineAllows, containerAllows, paused] =
-          await Promise.all([
-            getSitePolicies(),
-            getExceptions(),
-            getInlineAllows(),
-            getContainerAllows(),
-            getPaused(),
-          ]);
+        const [
+          policies,
+          exceptions,
+          inlineAllows,
+          containerAllows,
+          paused,
+          resourcePolicies,
+          resourceAllows,
+        ] = await Promise.all([
+          getSitePolicies(),
+          getExceptions(),
+          getInlineAllows(),
+          getContainerAllows(),
+          getPaused(),
+          getResourcePolicies(),
+          getResourceAllows(),
+        ]);
         const key = canon(msg.host);
         const flags = flagsForHost(policies, key);
         const allows = {
@@ -892,9 +1258,20 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           scriptHashes: inlineAllows[key]?.scripts ?? [],
           attrHashes: inlineAllows[key]?.attrs ?? [],
         };
+        const resources = {
+          modes: sanitizeResourceModes(resourcePolicies[key]),
+          allows: sanitizeResourceAllows(resourceAllows[key]),
+        };
         let activeCsp = null;
+        let domFilters = null;
+        let autoEnabled = [];
+        let warnings = [];
         try {
-          activeCsp = composePolicyFromFlags(flags, allows);
+          const plan = composeExecutionPlanFromFlags(flags, allows, resources);
+          activeCsp = plan.csp;
+          domFilters = plan.domFilters;
+          autoEnabled = plan.autoEnabled;
+          warnings = plan.warnings;
         } catch {
           // unexpressible stored bundle — surfaced in the popup as a profile
           // error rather than crashing the state fetch
@@ -912,7 +1289,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           exceptions: allows.origins,
           inlineAllows: { scripts: allows.scriptHashes, attrs: allows.attrHashes },
           containerAllows: containerAllows[key] ?? [],
+          resourcePolicies: resources.modes,
+          resourceAllows: resources.allows,
+          warnings,
           activeCsp,
+          domFilters,
+          autoEnabled,
         };
         state.tabOverride =
           typeof msg.tabId === "number" && (await isTabOverridden(msg.tabId));
@@ -998,6 +1380,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           inlineAllows: await addInlineAllow(msg.host, msg.kind, msg.hash),
         });
         break;
+      case "remove-inline-allow":
+        sendResponse({
+          inlineAllows: await removeInlineAllow(msg.host, msg.kind, msg.hash),
+        });
+        break;
       case "add-container-allow":
         sendResponse({
           containerAllows: await addContainerAllow(msg.host, msg.digest),
@@ -1007,6 +1394,36 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         sendResponse({
           containerAllows: await removeContainerAllow(msg.host, msg.digest),
         });
+        break;
+      case "set-resource-policies": {
+        const result = await setResourcePolicies(msg.host, msg.modes ?? {});
+        notifyStateChanged();
+        sendResponse({
+          ok: true,
+          resourcePolicies: result.modes,
+          autoEnabled: result.autoEnabled,
+        });
+        break;
+      }
+      case "add-resource-allow":
+        sendResponse({
+          resourceAllows: await addResourceAllow(
+            msg.host,
+            msg.directive,
+            msg.origin,
+          ),
+        });
+        notifyStateChanged();
+        break;
+      case "remove-resource-allow":
+        sendResponse({
+          resourceAllows: await removeResourceAllow(
+            msg.host,
+            msg.directive,
+            msg.origin,
+          ),
+        });
+        notifyStateChanged();
         break;
       case "clear-site":
         sendResponse(await clearSite(msg.host));
@@ -1020,25 +1437,36 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         sendResponse(await clearTab(msg.tabId));
         break;
       case "export-settings": {
-        const [sitePolicies, siteExceptions, siteInlineAllows, siteContainerAllows] =
-          await Promise.all([
-            getSitePolicies(),
-            getExceptions(),
-            getInlineAllows(),
-            getContainerAllows(),
-          ]);
-        sendResponse({
-          version: 2,
+        const [
           sitePolicies,
           siteExceptions,
           siteInlineAllows,
           siteContainerAllows,
+          siteResourcePolicies,
+          siteResourceAllows,
+        ] = await Promise.all([
+          getSitePolicies(),
+          getExceptions(),
+          getInlineAllows(),
+          getContainerAllows(),
+          getResourcePolicies(),
+          getResourceAllows(),
+        ]);
+        sendResponse({
+          version: 3,
+          sitePolicies,
+          siteExceptions,
+          siteInlineAllows,
+          siteContainerAllows,
+          siteResourcePolicies,
+          siteResourceAllows,
         });
         break;
       }
       case "import-settings": {
         const data = msg.data ?? {};
-        if (typeof data.version === "number" && data.version !== 2) {
+        const version = typeof data.version === "number" ? data.version : 2;
+        if (version !== 1 && version !== 2 && version !== 3) {
           throw new Error(`unsupported settings version: ${data.version}`);
         }
         const policies = {};
@@ -1074,12 +1502,32 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             }
           }
         }
+        // Resource policies (v3): every directive + mode is validated, and
+        // every allowed origin is normalised, so a bad import can never
+        // produce a broken CSP source list.
+        const resourcePolicies = {};
+        for (const [k, v] of Object.entries(data.siteResourcePolicies ?? {})) {
+          resourcePolicies[canon(k)] = normalizeResourceModes(v);
+        }
+        const resourceAllows = {};
+        for (const [k, v] of Object.entries(data.siteResourceAllows ?? {})) {
+          const hostKey = canon(k);
+          const raw = normalizeResourceAllows(v);
+          const clean = {};
+          for (const [directive, origins] of Object.entries(raw)) {
+            const list = origins.map(normalizeOrigin).filter(Boolean);
+            if (list.length > 0) clean[directive] = list;
+          }
+          if (Object.keys(clean).length > 0) resourceAllows[hostKey] = clean;
+        }
         await chrome.storage.local.set({
           [SITE_POLICIES_KEY]: policies,
           [SITE_MODES_KEY]: {}, // legacy store fully superseded by the import
           [EXCEPTIONS_KEY]: rekey(data.siteExceptions),
           [INLINE_ALLOWS_KEY]: rekey(data.siteInlineAllows),
           [CONTAINER_ALLOWS_KEY]: rekey(data.siteContainerAllows),
+          [RESOURCE_POLICIES_KEY]: resourcePolicies,
+          [RESOURCE_ALLOWS_KEY]: resourceAllows,
           [PAUSED_KEY]: {},
         });
         await syncRules();

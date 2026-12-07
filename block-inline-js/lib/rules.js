@@ -7,6 +7,7 @@
 import { composePolicyFromFlags } from "./policies.js";
 import { isFlags } from "./flags.js";
 import { normalizeHostForRule } from "./host.js";
+import { RESOURCE_MODES, networkKeyFor } from "./directives.js";
 
 /**
  * Rule-ID bands (rule IDs are int32, max 2^31 - 1).
@@ -18,9 +19,12 @@ export const RULE_BANDS = Object.freeze({
   SITE_POLICY: 1,
   /** Tab-scoped temporary overrides (v0.3): 100,000,000 – 199,999,999 */
   TAB_OVERRIDE: 100_000_000,
+  /** Network-level block rules (prefetch/ping): 200,000,000 – 399,999,999 */
+  NETWORK_BLOCK: 200_000_000,
 });
 
 const SITE_POLICY_ID_SPAN = RULE_BANDS.TAB_OVERRIDE - RULE_BANDS.SITE_POLICY;
+const NETWORK_BLOCK_ID_SPAN = 400_000_000 - RULE_BANDS.NETWORK_BLOCK;
 
 /**
  * Deterministic rule ID for a hostname (FNV-1a folded into the site-policy
@@ -67,6 +71,8 @@ export function ruleIdFor(host) {
  *   defaults to ruleIdFor(host) for backward compatibility / standalone use
  * @param {number[]} [excludedTabIds] tabs to exempt from this rule (safe overrides
  *   that preserve the site's own CSP instead of removing headers)
+ * @param {{modes?: object, allows?: object} | null} [resources] per-site resource
+ *   policies appended to the header (see lib/directives.js)
  * @returns {chrome.declarativeNetRequest.Rule}
  * @throws {Error} invalid flags, an unexpressible bundle, or no enforceable CSP
  */
@@ -76,9 +82,10 @@ export function buildRule(
   allows = {},
   explicitId = null,
   excludedTabIds = [],
+  resources = null,
 ) {
   if (!isFlags(flags)) throw new Error(`unknown policy flags: ${String(flags)}`);
-  const value = composePolicyFromFlags(flags, allows);
+  const value = composePolicyFromFlags(flags, allows, resources);
   if (!value) throw new Error("policy has no enforceable CSP");
   const apex = normalizeHostForRule(host);
   const rule = {
@@ -115,4 +122,112 @@ export function isPolicyRuleFor(rule, host) {
     rule.action?.type === "modifyHeaders" &&
     rule.condition?.requestDomains?.[0] === apex
   );
+}
+
+/**
+ * Deterministic rule ID for a host's network-level block rule.
+ *
+ * Derived from the host AND the blocked key (prefetch / ping), so one host
+ * can carry several independent block rules without an ID registry. The
+ * value is folded into the network-block band, which is disjoint from the
+ * policy and tab-override bands.
+ *
+ * @param {string} host
+ * @param {string} key network key (see lib/directives.js)
+ * @returns {number} stable positive rule id inside RULE_BANDS.NETWORK_BLOCK
+ */
+export function networkRuleIdFor(host, key) {
+  const input = `${normalizeHostForRule(host)}|${key}`;
+  let acc = 0x811c9dc5;
+  for (let i = 0; i < input.length; i++) {
+    acc ^= input.charCodeAt(i);
+    acc = Math.imul(acc, 0x01000193);
+  }
+  const slot = (acc >>> 0) % NETWORK_BLOCK_ID_SPAN;
+  return RULE_BANDS.NETWORK_BLOCK + slot;
+}
+
+/**
+ * Builds a declarativeNetRequest `block` rule for a request type CSP has no
+ * directive for (prefetch, ping).
+ *
+ * The rule is origin-aware on both sides:
+ * - `initiatorDomains: [apex]` — only requests started by this site.
+ * - `excludedRequestDomains: [apex]` (third-party mode only) — the site's
+ *   own resources stay reachable; everything else is refused.
+ *
+ * @param {string} host
+ * @param {string} key network key ("prefetch" | "ping")
+ * @param {"thirdParty"|"block"} mode restrictive mode; "allow" has no rule
+ * @param {number} [explicitId] caller-assigned rule id
+ * @returns {chrome.declarativeNetRequest.Rule}
+ * @throws {Error} unknown key or a non-restrictive mode
+ */
+export function buildNetworkBlockRule(host, key, mode, explicitId = null) {
+  const def = networkKeyFor(key);
+  if (!def) throw new Error(`unknown network key: ${String(key)}`);
+  if (mode !== RESOURCE_MODES.THIRD_PARTY && mode !== RESOURCE_MODES.BLOCK) {
+    throw new Error(`network block rule needs a restrictive mode: ${String(mode)}`);
+  }
+  const apex = normalizeHostForRule(host);
+  const rule = {
+    id: explicitId ?? networkRuleIdFor(apex, key),
+    priority: 1,
+    action: { type: "block" },
+    condition: {
+      initiatorDomains: [apex],
+      resourceTypes: [...def.dnrTypes],
+    },
+  };
+  if (mode === RESOURCE_MODES.THIRD_PARTY) {
+    // Keep the site's own requests; refuse everything the page pulls in.
+    rule.condition.excludedRequestDomains = [apex];
+  }
+  return rule;
+}
+
+/**
+ * True when the given dynamic rule was produced by buildNetworkBlockRule for
+ * `host`/`key`.
+ * @param {chrome.declarativeNetRequest.Rule} rule
+ * @param {string} host
+ * @param {string} key
+ * @returns {boolean}
+ */
+export function isNetworkRuleFor(rule, host, key) {
+  const apex = normalizeHostForRule(host);
+  return (
+    rule.id === networkRuleIdFor(apex, key) &&
+    rule.action?.type === "block" &&
+    rule.condition?.initiatorDomains?.[0] === apex
+  );
+}
+
+/**
+ * Assigns collision-free rule IDs to every (host, network key) pair by
+ * linear probing inside the network-block band — the same deterministic
+ * strategy as the site-policy band, so IDs stay stable across restarts
+ * without persisting an allocation table.
+ *
+ * @param {{host: string, modes: object}[]} networkHosts sorted hosts
+ * @returns {Map<string, number>} `"<host>|<key>"` → assigned rule id
+ */
+export function allocatedNetworkRuleIds(networkHosts) {
+  const used = new Set();
+  const ids = new Map();
+  for (const { host, modes } of networkHosts) {
+    const apex = normalizeHostForRule(host);
+    for (const key of Object.keys(modes ?? {})) {
+      let id = networkRuleIdFor(apex, key);
+      while (used.has(id)) {
+        id++;
+        if (id >= RULE_BANDS.NETWORK_BLOCK + NETWORK_BLOCK_ID_SPAN) {
+          id = RULE_BANDS.NETWORK_BLOCK;
+        }
+      }
+      used.add(id);
+      ids.set(`${apex}|${key}`, id);
+    }
+  }
+  return ids;
 }

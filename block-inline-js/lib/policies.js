@@ -6,21 +6,28 @@
  * observer content script records what loads.
  *
  * SCOPE (deliberate choices, not omissions):
- * - We gate script EXECUTION, not data flow. `connect-src` is unset, so
- *   XHR/fetch/WebSocket are unrestricted and a same-origin script can still
- *   exfiltrate cross-origin (subject to CORS). Tracking that is out of scope.
- * - `worker-src`/`child-src` are unset and fall back to `script-src`. In
- *   NO_SCRIPTS (`script-src 'none'`) Web Workers are therefore implicitly
- *   blocked; in FIRST_PARTY_ONLY same-origin workers are allowed. Intentional.
- * - `style-src` and `form-action` are unset: inline styles still work
- *   (fine for script-blocking) and forms may submit anywhere — the next
- *   directive to add if the extension grows beyond script control.
+ * - We gate script EXECUTION by default; the resource-type directives
+ *   (img-src, connect-src, frame-src, form-action, font-src, style-src,
+ *   media-src, worker-src, manifest-src, default-src) are opt-in per site and
+ *   live in their own store (see lib/directives.js). They never weaken a
+ *   script posture.
+ * - `connect-src` is unset by default, so XHR/fetch/WebSocket stay
+ *   unrestricted until a site opts in.
+ * - `worker-src`/`child-src` are unset by default and fall back to
+ *   `script-src`. In NO_SCRIPTS (`script-src 'none'`) Web Workers are
+ *   therefore implicitly blocked; in FIRST_PARTY_ONLY same-origin workers are
+ *   allowed. Intentional.
  * - `script-src-attr` is only honored by Chrome 111+ / Firefox 118+. Older
  *   engines ignore it and fall back to `script-src`, so (lacking
  *   'unsafe-inline') handlers are still blocked — a conservative failure.
  */
 
-import { MODES, PRESETS } from "./flags.js";
+import { MODES, PRESETS, REMOVAL_FLAG_BY_CATEGORY, enforceDomBase } from "./flags.js";
+import {
+  RESOURCE_DIRECTIVES,
+  RESOURCE_MODES,
+  cspSourcesFor,
+} from "./directives.js";
 
 // Modes now live in lib/flags.js (the flag bundle is the source of truth);
 // re-exporting keeps existing importers working.
@@ -93,33 +100,200 @@ const SHA256_RE = /^sha256-[A-Za-z0-9+/]{40,}={0,2}$/;
  *
  * @param {{[K in keyof typeof import("./flags.js").DEFAULT_FLAGS]: boolean}} flags
  * @param {{origins?: string[], scriptHashes?: string[], attrHashes?: string[]}} [allows]
+ * @param {{modes?: object, allows?: object}} [resources] per-site resource
+ *   policies (see lib/directives.js): `modes` maps a directive to
+ *   allow/thirdParty/block, `allows` maps a directive to extra origins
  * @returns {string | null} policy value or null when the bundle needs no CSP
  */
-export function composePolicyFromFlags(flags, allows = {}) {
+export function composePolicyFromFlags(flags, allows = {}, resources = null) {
+  const { parts } = composePolicyParts(flags, allows, resources);
+  if (parts.length === 0) return null;
+  return parts.join("; ");
+}
+
+/**
+ * Splits a policy into its directive parts plus any warnings. The single
+ * source of truth for both `composePolicyFromFlags` and
+ * `composeExecutionPlanFromFlags`, so the deployed header and the warnings
+ * the popup shows can never drift apart.
+ *
+ * @param {object} flags
+ * @param {object} [allows]
+ * @param {{modes?: object, allows?: object} | null} [resources]
+ * @returns {{parts: string[], warnings: string[], hasScriptSrc: boolean}}
+ */
+function composePolicyParts(flags, allows = {}, resources = null) {
   const posture = postureOf(flags);
-  if (posture.head === null) return null;
+  const scriptParts = [];
 
-  const origins = dedupe((allows.origins ?? []).map(normalizeOrigin).filter(Boolean));
-  const scriptHashes = dedupe(
-    (allows.scriptHashes ?? []).map(String).filter((h) => SHA256_RE.test(h)),
-  );
-  // tolerate the observer's "attr-" prefixed form
-  const attrHashes = dedupe(
-    (allows.attrHashes ?? [])
-      .map((h) => String(h).replace(/^attr-/, ""))
-      .filter((h) => SHA256_RE.test(h)),
-  );
+  if (posture.head !== null) {
+    const origins = dedupe(
+      (allows.origins ?? []).map(normalizeOrigin).filter(Boolean),
+    );
+    const scriptHashes = dedupe(
+      (allows.scriptHashes ?? []).map(String).filter((h) => SHA256_RE.test(h)),
+    );
+    // tolerate the observer's "attr-" prefixed form
+    const attrHashes = dedupe(
+      (allows.attrHashes ?? [])
+        .map((h) => String(h).replace(/^attr-/, ""))
+        .filter((h) => SHA256_RE.test(h)),
+    );
 
-  const srcParts = [...origins, ...scriptHashes];
-  const scriptSrc =
-    posture.head === "'none'"
-      ? srcParts.length > 0
-        ? srcParts.join(" ")
-        : "'none'"
-      : [posture.head, ...srcParts].join(" ");
-  const attrDirective =
-    attrHashes.length > 0 ? `script-src-attr ${attrHashes.join(" ")}` : "script-src-attr 'none'";
-  return `script-src ${scriptSrc}; ${attrDirective}; object-src 'none'; base-uri 'none'`;
+    const srcParts = [...origins, ...scriptHashes];
+    const scriptSrc =
+      posture.head === "'none'"
+        ? srcParts.length > 0
+          ? srcParts.join(" ")
+          : "'none'"
+        : [posture.head, ...srcParts].join(" ");
+    const attrDirective =
+      attrHashes.length > 0
+        ? `script-src-attr ${attrHashes.join(" ")}`
+        : "script-src-attr 'none'";
+    scriptParts.push(
+      `script-src ${scriptSrc}`,
+      attrDirective,
+      "object-src 'none'",
+      "base-uri 'none'",
+    );
+  }
+
+  const { parts, warnings } = composeResourceParts(resources, {
+    hasScriptSrc: posture.head !== null,
+    scriptHead: posture.head,
+  });
+
+  return {
+    parts: [...scriptParts, ...parts],
+    warnings,
+    hasScriptSrc: posture.head !== null,
+  };
+}
+
+/**
+ * Composes the resource-type directive arm of a policy.
+ *
+ * Every directive is emitted at most once and in registry order, so a policy
+ * can never contain a duplicate or a self-conflicting directive. `default-src`
+ * is only emitted alongside an explicit `script-src`: it is a *fallback*, so
+ * on its own it would silently become the script policy and block inline
+ * scripts.
+ *
+ * `script-src 'none'` stays authoritative: a `worker-src 'self'` request would
+ * re-permit same-origin workers (worker-src overrides the script-src
+ * fallback), so it is downgraded to `'none'` and reported as a warning.
+ *
+ * @param {{modes?: object, allows?: object} | null} resources
+ * @param {{hasScriptSrc: boolean, scriptHead?: string | null}} context
+ * @returns {{parts: string[], warnings: string[]}}
+ */
+export function composeResourceParts(resources, context = {}) {
+  const modes = resources?.modes ?? {};
+  const allows = resources?.allows ?? {};
+  const parts = [];
+  const warnings = [];
+  const hasScriptSrc = Boolean(context.hasScriptSrc);
+
+  for (const def of RESOURCE_DIRECTIVES) {
+    const mode = modes[def.key];
+    if (!mode || mode === RESOURCE_MODES.ALLOW) continue;
+
+    if (def.requiresScriptPosture && !hasScriptSrc) {
+      warnings.push(
+        `${def.key} was skipped: it is only a fallback and would otherwise ` +
+          `become the script policy. Blocking inline scripts was enabled for you.`,
+      );
+      continue;
+    }
+
+    let effective = mode;
+    if (
+      def.scriptNoneConflict &&
+      context.scriptHead === "'none'" &&
+      mode === RESOURCE_MODES.THIRD_PARTY
+    ) {
+      effective = RESOURCE_MODES.BLOCK;
+      warnings.push(
+        `${def.key} 'self' would re-allow same-origin workers and override ` +
+          `script-src 'none'; kept 'none' instead.`,
+      );
+    }
+
+    const extraOrigins = (allows[def.key] ?? [])
+      .map(normalizeOrigin)
+      .filter(Boolean);
+    const sources = cspSourcesFor(def, effective, extraOrigins);
+    if (!sources) continue;
+    parts.push(`${def.key} ${sources.join(" ")}`);
+  }
+
+  return { parts, warnings };
+}
+
+/**
+ * True when the requested resource policies can only be expressed next to a
+ * script posture (i.e. `default-src` is restricted but the site has no
+ * script-src). The caller completes the bundle with `enforceInlineBase` so
+ * the restriction is never silently dropped.
+ *
+ * @param {{modes?: object}} [resources]
+ * @returns {boolean}
+ */
+export function resourcePolicyNeedsScriptPosture(resources) {
+  const modes = resources?.modes ?? {};
+  return RESOURCE_DIRECTIVES.some(
+    (def) =>
+      def.requiresScriptPosture &&
+      modes[def.key] &&
+      modes[def.key] !== RESOURCE_MODES.ALLOW,
+  );
+}
+
+/**
+ * Composes the DOM-sanitizer arm from the four Tier-3 flags — the removal
+ * surface a CSP string cannot reach (import maps, speculation rules, JSON-LD,
+ * and embedded JSON data are all declarative elements, not network requests).
+ *
+ * Tier-1/2 flags never add DOM filters: the CSP arm owns classic/module
+ * script posture and inline-event/Javascript-URL enforcement, so a bundle
+ * whose only request is script posture must not imply DOM cleanup.
+ *
+ * @param {object} flags the flag bundle
+ * @returns {string[] | null} category list of elements to strip, or null when
+ *   the bundle needs no DOM sanitization (keeps popup readout truthful — a
+ *   Tier-3-only bundle gets a real DOM arm instead of a silent null CSP)
+ */
+export function composeDomFiltersFromFlags(flags) {
+  const categories = [];
+  for (const [category, flagKey] of Object.entries(REMOVAL_FLAG_BY_CATEGORY)) {
+    if (flags[flagKey]) categories.push(category);
+  }
+  return categories.length > 0 ? categories : null;
+}
+
+/**
+ * Resolves the full execution plan for a flag bundle — the middleware surface
+ * the service worker and popup consume. Returns BOTH arms the flag body can
+ * express, enriched bottom-up by enforceDomBase, so no Tier-3 toggle can be a
+ * silently dead flag:
+ *
+ *   - `csp`         the CSP string (or null) for Tier-1/2 posture
+ *   - `domFilters`  element categories to strip (or null) for Tier-3 cleanup
+ *   - `autoEnabled` flags that enforceDomBase had to enable to make the
+ *                   requested removal expressible (depends on module scripts)
+ *
+ * @param {object} flags the flag bundle
+ * @param {{origins?: string[], scriptHashes?: string[], attrHashes?: string[]}} [allows]
+ * @param {{modes?: object, allows?: object} | null} [resources] per-site resource policies
+ * @returns {{csp: string | null, domFilters: string[] | null, autoEnabled: string[], warnings: string[]}}
+ */
+export function composeExecutionPlanFromFlags(flags, allows = {}, resources = null) {
+  const { flags: enriched, autoEnabled } = enforceDomBase(flags);
+  const { parts, warnings } = composePolicyParts(enriched, allows, resources);
+  const csp = parts.length > 0 ? parts.join("; ") : null;
+  const domFilters = composeDomFiltersFromFlags(enriched);
+  return { csp, domFilters, autoEnabled, warnings };
 }
 
 /**

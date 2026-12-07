@@ -19,6 +19,7 @@
  * expressed in CSP (see composePolicyFromFlags).
  */
 
+/** @type {{readonly OBSERVE: "observe"; readonly FIRST_PARTY_ONLY: "firstPartyOnly"; readonly NO_SCRIPTS: "noScripts"}} */
 export const MODES = Object.freeze({
   OBSERVE: "observe",
   FIRST_PARTY_ONLY: "firstPartyOnly",
@@ -26,6 +27,7 @@ export const MODES = Object.freeze({
 });
 
 /** Canonical flag names, in UI order. */
+/** @type {readonly (keyof typeof DEFAULT_FLAGS)[]} */
 export const FLAG_KEYS = Object.freeze([
   "blockClassicScripts",
   "blockModuleScripts",
@@ -69,10 +71,11 @@ export const REMOVAL_FLAG_BY_CATEGORY = Object.freeze({
 /**
  * Builds a full flag bundle from partial overrides. Throws on unknown keys so
  * a typo can never silently disable a control.
- * @param {Partial<typeof DEFAULT_FLAGS>} [overrides]
+ * @param {Partial<{[K in keyof typeof DEFAULT_FLAGS]: boolean}>} [overrides]
  * @returns {{[K in keyof typeof DEFAULT_FLAGS]: boolean}}
  */
 export function makeFlags(overrides = {}) {
+  /** @type {{[K in keyof typeof DEFAULT_FLAGS]: boolean}} */
   const flags = { ...DEFAULT_FLAGS };
   for (const [key, value] of Object.entries(overrides)) {
     if (!FLAG_KEYS.includes(key)) throw new Error(`unknown flag: ${key}`);
@@ -97,7 +100,7 @@ export function isFlags(value) {
  * toggles like "Block external scripts" alone, the popup completes the bundle
  * and reports what it enabled. Pure DOM/report bundles (no CSP posture) are
  * returned untouched.
- * @param {object} flags
+ * @param {{[K in keyof typeof DEFAULT_FLAGS]: boolean}} flags
  * @returns {{flags: {[K in keyof typeof DEFAULT_FLAGS]: boolean}, autoEnabled: string[]}}
  */
 export function enforceInlineBase(flags) {
@@ -110,6 +113,32 @@ export function enforceInlineBase(flags) {
     flags.blockJavascriptUrls;
   const autoEnabled = [];
   if (wantsCsp && (!flags.blockClassicScripts || !flags.blockModuleScripts)) {
+    if (!flags.blockClassicScripts) autoEnabled.push("blockClassicScripts");
+    if (!flags.blockModuleScripts) autoEnabled.push("blockModuleScripts");
+    flags = { ...flags, blockClassicScripts: true, blockModuleScripts: true };
+  }
+  return { flags, autoEnabled };
+}
+
+/**
+ * Bottom-up enrichment for Tier-3 DOM removals: when a module-tied feature
+ * (import maps, speculation rules) is removed while module scripts are
+ * disabled, auto-enable both classic and module inline scripts so the
+ * configuration is expressible. Pure data cleanup (JSON-LD, JSON data) is
+ * served by the DOM arm alone and never forces the module-script base.
+ *
+ * @param {{[K in keyof typeof DEFAULT_FLAGS]: boolean}} flags
+ * @returns {{flags: {[K in keyof typeof DEFAULT_FLAGS]: boolean}, autoEnabled: string[]}}
+ */
+export function enforceDomBase(flags) {
+  const wantsModuleBase =
+    flags.blockImportMaps ||
+    flags.blockSpeculationRules;
+  // Pure data cleanup (json-ld / json-data) is served by the DOM sanitizer arm
+  // alone: removing those containers needs no module-script setup, so we never
+  // auto-enable the classic+module pair for them.
+  const autoEnabled = [];
+  if (wantsModuleBase && (!flags.blockClassicScripts || !flags.blockModuleScripts)) {
     if (!flags.blockClassicScripts) autoEnabled.push("blockClassicScripts");
     if (!flags.blockModuleScripts) autoEnabled.push("blockModuleScripts");
     flags = { ...flags, blockClassicScripts: true, blockModuleScripts: true };
@@ -184,7 +213,7 @@ export function presetFor(name) {
 export function modeForFlags(flags) {
   if (!isFlags(flags)) return null;
   for (const [mode, bundle] of Object.entries(PRESETS)) {
-    if (FLAG_KEYS.every((k) => flags[k] === bundle[k])) return mode;
+    if (FLAG_KEYS.every((k) => flags[k] === bundle[k])) return /** @type {keyof typeof MODES} */ (mode);
   }
   return null;
 }

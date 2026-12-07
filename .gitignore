@@ -38,3 +38,10 @@ misc
 
 
 jsconfig.json
+
+# Stale pre-reorg duplicates of the canonical sources under block-inline-js/
+# (never referenced by the build; safe to delete locally)
+/observer.js
+/extension/
+/block-inline-js/scripts/vendor.mjs
+/block-inline-js/scripts/vendor-content-script.mjs
